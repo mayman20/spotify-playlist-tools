@@ -17,16 +17,16 @@ export const scripts: Script[] = [
     description: 'Mirror your liked songs into a private playlist.',
     icon: 'Heart',
     configFields: [
-      { name: 'targetPlaylist', label: 'Target Playlist', type: 'select', options: ['Create New', 'Liked Songs Mirror', 'My Collection'] },
+      { name: 'targetPlaylist', label: 'Target Playlist', type: 'select', options: ['Managed playlist (find or create)'] },
     ],
   },
   {
     id: 'archive-old-playlists',
     name: 'Archive Old Playlists',
-    description: 'Move playlists older than X months into an Archive folder.',
+    description: 'Rename stale playlists with an [Archive] prefix after reviewing the list. Runs from the Library page.',
     icon: 'Archive',
     enabled: false,
-    disabledReason: 'Planned feature; Spotify playlist folder management is not supported by the API.',
+    disabledReason: 'Use the Library page: it previews which playlists would be renamed before anything changes.',
     configFields: [
     ],
   },
@@ -36,7 +36,7 @@ export const scripts: Script[] = [
     description: 'Build a Vaulted playlist from your library playlists, including songs that are not liked.',
     icon: 'Lock',
     configFields: [
-      { name: 'targetPlaylist', label: 'Vault Playlist', type: 'select', options: ['Create New', 'The Vault', 'Favorites Vault'] },
+      { name: 'targetPlaylist', label: 'Vault Playlist', type: 'select', options: ['Managed playlist (find or create)'] },
     ],
   },
 ];

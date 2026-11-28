@@ -30,12 +30,13 @@ def make_settings() -> Settings:
     return settings
 
 
-def play(when: datetime, name="Song", artist="Artist", ms=180_000, source="recent", track_id="t1") -> dict:
+def play(when: datetime, name="Song", artist="Artist", ms=180_000, source="recent", track_id=None) -> dict:
     return {
         "played_at": when,
         "track_id": track_id,
         "track_name": name,
         "artist_name": artist,
+        "primary_artist": artist,
         "album_name": "Album",
         "ms_played": ms,
         "source": source,
@@ -48,7 +49,7 @@ class StorageTests(unittest.TestCase):
 
     def test_insert_is_idempotent_and_round_trips(self):
         t = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
-        plays = [play(t), play(t + timedelta(minutes=4), name="Other")]
+        plays = [play(t, track_id="t1"), play(t + timedelta(minutes=4), name="Other", track_id="t2")]
         self.assertEqual(history.insert_plays(self.settings, "u1", plays), 2)
         self.assertEqual(history.insert_plays(self.settings, "u1", plays), 0)
         stored = history.fetch_plays(self.settings, "u1")
@@ -81,21 +82,57 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(plays[0]["ms_played"], 200_000)
         self.assertEqual(plays[0]["source"], "recent")
 
-    def test_parse_extended_history_skips_short_podcast_and_overlap(self):
-        cutoff = datetime(2026, 11, 28, tzinfo=timezone.utc)
+    def test_parse_extended_history_keeps_skips_and_fields_drops_podcasts(self):
         entries = [
             {"ts": "2026-01-01T12:03:00Z", "ms_played": 180_000, "master_metadata_track_name": "Keep",
-             "master_metadata_album_artist_name": "Art", "spotify_track_uri": "spotify:track:xyz"},
-            {"ts": "2026-01-01T12:05:00Z", "ms_played": 5_000, "master_metadata_track_name": "Skip"},
+             "master_metadata_album_artist_name": "Tyler, The Creator", "spotify_track_uri": "spotify:track:xyz",
+             "skipped": False, "shuffle": True, "platform": "ios", "conn_country": "US",
+             "reason_start": "clickrow", "reason_end": "trackdone", "offline": False, "incognito_mode": False,
+             "ip_addr": "203.0.113.9", "user_agent_decrypted": "secret-ish"},
+            {"ts": "2026-01-01T12:05:00Z", "ms_played": 5_000, "master_metadata_track_name": "Skip", "skipped": True},
             {"ts": "2026-01-01T12:09:00Z", "ms_played": 600_000, "master_metadata_track_name": None,
              "episode_name": "Podcast"},
-            {"ts": "2026-11-28T10:00:00Z", "ms_played": 100_000, "master_metadata_track_name": "Overlap"},
+            {"ts": "2026-01-01T12:10:00Z", "ms_played": 0, "master_metadata_track_name": "Zero"},
         ]
-        plays = history.parse_extended_history(entries, before=cutoff)
-        self.assertEqual([p["track_name"] for p in plays], ["Keep"])
-        self.assertEqual(plays[0]["played_at"], datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc))
-        self.assertEqual(plays[0]["track_id"], "xyz")
-        self.assertEqual(plays[0]["source"], "import")
+        plays = history.parse_extended_history(entries)
+        self.assertEqual([p["track_name"] for p in plays], ["Keep", "Skip"])
+        keep = plays[0]
+        self.assertEqual(keep["played_at"], datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual((keep["track_id"], keep["primary_artist"]), ("xyz", "Tyler, The Creator"))
+        self.assertEqual((keep["shuffle"], keep["platform"], keep["reason_end"]), (True, "ios", "trackdone"))
+        self.assertNotIn("ip_addr", keep)
+        self.assertNotIn("secret-ish", repr(plays))
+        self.assertTrue(plays[1]["skipped"])
+
+
+class ImportMergeTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = make_settings()
+
+    def test_imported_plays_replace_matching_collected_plays_only(self):
+        t = datetime(2026, 11, 27, 22, 0, tzinfo=timezone.utc)
+        history.insert_plays(self.settings, "u1", [
+            play(t + timedelta(minutes=3), name="X"),            # end-of-play timestamp of the imported X
+            play(t + timedelta(minutes=10), name="Y"),            # no import covers this: keep
+            play(t + timedelta(minutes=3, seconds=5), name="Z"),  # same time, different song: keep
+        ])
+        imported = [play(t, name="x ", ms=180_000, source="import")]
+        self.assertEqual(history.remove_recent_duplicates(self.settings, "u1", imported), 1)
+        history.insert_plays(self.settings, "u1", imported)
+        names = sorted((p["track_name"], p["source"]) for p in history.fetch_plays(self.settings, "u1"))
+        self.assertEqual(names, [("Y", "recent"), ("Z", "recent"), ("x ", "import")])
+
+    def test_old_table_gains_new_columns(self):
+        tmp = tempfile.mkdtemp()
+        env = {"APP_ENV": "development", "DATABASE_URL": f"sqlite:///{tmp}/old.db"}
+        with patch.dict(os.environ, env, clear=True):
+            settings = Settings()
+        history._execute(settings, "CREATE TABLE plays (spotify_user_id TEXT NOT NULL, played_at TEXT NOT NULL,"
+                         " track_id TEXT, track_name TEXT NOT NULL, artist_name TEXT NOT NULL, album_name TEXT,"
+                         " ms_played INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY (spotify_user_id, played_at))")
+        history.init_history(settings)
+        columns = {row[1] for row in history._execute(settings, "PRAGMA table_info(plays)", fetch=True)}
+        self.assertTrue({"primary_artist", "skipped", "platform", "context_uri"} <= columns)
 
 
 class StatsTests(unittest.TestCase):
@@ -125,6 +162,35 @@ class StatsTests(unittest.TestCase):
         late = next(d for d in stats["dayparts"] if d["name"] == "Late night")
         self.assertEqual(late["minutes"], 5.0)
         self.assertTrue(stats["minutes_are_estimates"])
+
+    def test_skips_add_minutes_not_plays_and_commas_stay_in_artist_names(self):
+        now = datetime(2026, 11, 28, 22, 0, tzinfo=NY)
+        plays = [
+            play(datetime(2026, 11, 28, 20, 0, tzinfo=NY), name="Song", artist="Tyler, The Creator", source="import"),
+            play(datetime(2026, 11, 28, 20, 5, tzinfo=NY), name="Skipped", artist="Other", ms=6_000, source="import"),
+        ]
+        stats = history.compute_listening_stats(plays, NY, now, days=7)
+        self.assertEqual(stats["totals"]["today_minutes"], 3.1)
+        self.assertEqual(stats["totals"]["week_plays"], 1)
+        self.assertEqual(stats["top_artists"][0]["name"], "Tyler, The Creator")
+        self.assertFalse(stats["minutes_are_estimates"])
+
+    def test_daily_average_uses_tracked_days_and_long_ranges_bucket(self):
+        now = datetime(2026, 11, 28, 22, 0, tzinfo=NY)
+        recent = [play(datetime(2026, 11, 27, 20, 0, tzinfo=NY), ms=600_000),
+                  play(datetime(2026, 11, 28, 20, 0, tzinfo=NY), ms=600_000)]
+        stats = history.compute_listening_stats(recent, NY, now, days=30)
+        self.assertEqual(stats["totals"]["tracked_days"], 2)
+        self.assertEqual(stats["totals"]["daily_average_minutes"], 10.0)
+        self.assertEqual(stats["granularity"], "day")
+        lifetime = recent + [play(datetime(2019, 3, 5, 9, 0, tzinfo=NY), name="Old", ms=240_000, source="import")]
+        all_time = history.compute_listening_stats(lifetime, NY, now, days=0)
+        self.assertEqual(all_time["granularity"], "month")
+        self.assertEqual(all_time["daily"][0]["date"], "2019-03-01")
+        self.assertEqual(all_time["totals"]["window_plays"], 3)
+        year = history.compute_listening_stats(lifetime, NY, now, days=365)
+        self.assertEqual(year["granularity"], "week")
+        self.assertEqual(year["totals"]["window_plays"], 2)
 
     def test_empty_history(self):
         stats = history.compute_listening_stats([], NY, datetime(2026, 11, 28, tzinfo=timezone.utc))

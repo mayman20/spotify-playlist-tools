@@ -99,6 +99,14 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(fn.call_count, 6)
         self.assertEqual(self.n["time"].sleep.call_count, 5)
 
+    def test_requests_style_connection_errors_also_retry(self):
+        # requests.exceptions.ConnectionError is not a subclass of the builtin ConnectionError.
+        RequestsConnectionError = type("ConnectionError", (IOError,), {})
+        self.assertFalse(issubclass(RequestsConnectionError, ConnectionError))
+        fn = Mock(side_effect=[RequestsConnectionError("reset"), "ok"])
+        self.assertEqual(self.n["real_backoff"](fn), "ok")
+        self.assertEqual(self.n["time"].sleep.call_count, 1)
+
     def test_programming_error_is_not_retried(self):
         fn = Mock(side_effect=ValueError("bad input"))
         with self.assertRaises(ValueError):

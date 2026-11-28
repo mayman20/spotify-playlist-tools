@@ -3,8 +3,18 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ExternalLink, Music2, RefreshCw } from "lucide-react";
-import { fetchPlaylistFreshness, runArchiveStale } from "@/lib/api";
+import { fetchPlaylistFreshness, runArchiveStale, type ArchiveItem } from "@/lib/api";
 import { toast } from "@/components/ui/use-toast";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 
 type FreshPlaylist = {
   id: string;
@@ -18,7 +28,10 @@ type FreshPlaylist = {
   spotify_url: string;
   is_vaulted_tagged: boolean;
   is_liked_tagged: boolean;
+  is_automation?: boolean;
 };
+
+type ArchivePreview = { items: ArchiveItem[]; protectedNames: string[] };
 
 function freshnessStyle(score: number) {
   const clamped = Math.max(0, Math.min(score, 100));
@@ -31,7 +44,7 @@ function freshnessStyle(score: number) {
 }
 
 function freshnessLabel(daysSinceActivity: number) {
-  if (daysSinceActivity > 900) return "Last activity unknown";
+  if (daysSinceActivity >= 999) return "Last activity unknown";
   if (daysSinceActivity === 0) return "Active today";
   if (daysSinceActivity === 1) return "Active 1 day ago";
   return `Active ${daysSinceActivity} days ago`;
@@ -53,6 +66,7 @@ export default function Library() {
   const [threshold, setThreshold] = useState("30");
   const [prefix, setPrefix] = useState("[Archive]");
   const [archiving, setArchiving] = useState(false);
+  const [preview, setPreview] = useState<ArchivePreview | null>(null);
 
   function load() {
     setLoading(true);
@@ -72,22 +86,47 @@ export default function Library() {
 
   const staleCount = useMemo(() => {
     const t = Number(threshold);
+    const archivePrefix = (prefix || "[Archive]").trim();
     if (Number.isNaN(t)) return 0;
-    return playlists.filter((p) => p.freshness_score <= t).length;
-  }, [playlists, threshold]);
+    // Mirror the backend: already-archived and automation playlists are skipped.
+    return playlists.filter((p) => p.freshness_score <= t && !p.is_automation && !p.name.startsWith(archivePrefix))
+      .length;
+  }, [playlists, threshold, prefix]);
 
-  function handleArchive() {
+  function validThreshold(): number | null {
     const t = Number(threshold);
     if (Number.isNaN(t) || t < 0 || t > 100) {
       toast({ title: "Invalid threshold", description: "Use a value between 0 and 100.", variant: "destructive" });
-      return;
+      return null;
     }
+    return t;
+  }
+
+  // Step 1: ask the backend which playlists would be renamed, without changing anything.
+  function handlePreview() {
+    const t = validThreshold();
+    if (t === null) return;
+    setArchiving(true);
+    runArchiveStale(t, prefix || "[Archive]", true)
+      .then((resp) => setPreview({ items: resp.result.would_archive, protectedNames: resp.result.protected }))
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : "Archive preview failed.";
+        toast({ title: "Archive preview failed", description: msg, variant: "destructive" });
+      })
+      .finally(() => setArchiving(false));
+  }
+
+  // Step 2: rename only after the user confirms the exact list.
+  function handleConfirmArchive() {
+    const t = validThreshold();
+    if (t === null) return;
+    setPreview(null);
     setArchiving(true);
     runArchiveStale(t, prefix || "[Archive]")
       .then((resp) => {
         toast({
           title: "Archive run complete",
-          description: `Archived ${resp.result.archived_count} playlists.`,
+          description: `Renamed ${resp.result.archived_count} playlists. Remove the prefix in Spotify to undo.`,
         });
         load();
       })
@@ -128,8 +167,8 @@ export default function Library() {
               <Input value={prefix} onChange={(e) => setPrefix(e.target.value)} placeholder="[Archive]" />
             </div>
             <div className="flex items-end">
-              <Button onClick={handleArchive} disabled={archiving || loading} className="w-full sm:w-auto">
-                {archiving ? "Running..." : `Archive ${staleCount} Playlist(s)`}
+              <Button onClick={handlePreview} disabled={archiving || loading} className="w-full sm:w-auto">
+                {archiving ? "Checking..." : `Review ${staleCount} playlist${staleCount === 1 ? "" : "s"} to archive`}
               </Button>
             </div>
           </div>
@@ -237,6 +276,45 @@ export default function Library() {
           ) : null}
         </CardContent>
       </Card>
+      <AlertDialog open={preview !== null} onOpenChange={(open) => !open && setPreview(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {preview?.items.length
+                ? `Rename ${preview.items.length} playlist${preview.items.length === 1 ? "" : "s"}?`
+                : "Nothing to archive"}
+            </AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-3 text-sm">
+                {preview?.items.length ? (
+                  <>
+                    <p>These playlists will get the "{prefix || "[Archive]"}" prefix. Nothing is deleted.</p>
+                    <ul className="max-h-56 space-y-1 overflow-y-auto rounded-md border p-2">
+                      {preview.items.map((item) => (
+                        <li key={item.id} className="flex justify-between gap-3">
+                          <span className="truncate text-foreground">{item.old_name}</span>
+                          <span className="shrink-0 tabular-nums">score {item.freshness_score}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                ) : (
+                  <p>No playlists are at or below this score.</p>
+                )}
+                {preview?.protectedNames.length ? (
+                  <p>Protected automation playlists (never archived): {preview.protectedNames.join(", ")}.</p>
+                ) : null}
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            {preview?.items.length ? (
+              <AlertDialogAction onClick={handleConfirmArchive}>Rename playlists</AlertDialogAction>
+            ) : null}
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

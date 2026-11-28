@@ -11,21 +11,27 @@ load_dotenv("backend/.env")
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 from .config import Settings
-from .db import delete_tokens, get_tokens, init_db
+import psycopg
+from spotipy.exceptions import SpotifyException
+
+from .db import delete_tokens, get_authorized_at, get_tokens, init_db
 from .history import (
     collect_recent_plays,
     compute_listening_stats,
+    compute_streak,
     count_plays,
-    earliest_played_at,
-    fetch_plays,
+    fetch_play_days,
+    fetch_stat_rows,
     init_history,
     insert_plays,
     list_user_ids,
     parse_extended_history,
+    play_dates,
+    remove_recent_duplicates,
     resolve_timezone,
 )
 from .security import (
@@ -38,15 +44,20 @@ from .security import (
     read_session_token,
     read_state,
 )
-from .spotify_auth import build_authorize_url, exchange_code_for_tokens, get_spotify_client_for_user, store_login_tokens
+from .spotify_auth import (
+    ReconnectRequired,
+    build_authorize_url,
+    exchange_code_for_tokens,
+    get_spotify_client_for_user,
+    store_login_tokens,
+)
 from .tasks import (
+    OverwriteConfirmationRequired,
     get_artist_catalog_depth,
     get_automation_targets,
     get_dashboard_overview,
     get_genre_breakdown,
     get_genre_playlist_recommendations,
-    get_listening_pattern,
-    get_mood_timeline,
     get_playlist_freshness,
     get_recently_played,
     get_track_longevity,
@@ -74,6 +85,48 @@ def _spotify_error_code(exc: httpx.HTTPStatusError) -> str:
 
 settings = Settings()
 app = FastAPI(title="Spotipy Scripts API", version="0.2.0")
+
+REAUTH_AFTER_DAYS = 180  # Spotify refresh tokens expire 6 months after sign-in.
+
+
+@app.middleware("http")
+async def json_errors(request: Request, call_next):
+    """Turn unhandled errors into JSON the dashboard can act on (registered inside CORS)."""
+    try:
+        return await call_next(request)
+    except ReconnectRequired:
+        return JSONResponse(
+            {"detail": "Spotify sign-in expired. Reconnect Spotify.", "reconnect_required": True}, status_code=401
+        )
+    except OverwriteConfirmationRequired as exc:
+        return JSONResponse(
+            {
+                "detail": str(exc),
+                "confirm_required": True,
+                "playlist_name": exc.playlist_name,
+                "track_count": exc.track_count,
+            },
+            status_code=409,
+        )
+    except SpotifyException as exc:
+        status = exc.http_status or 502
+        if status == 401:
+            return JSONResponse({"detail": "Spotify rejected the session.", "reconnect_required": True}, status_code=401)
+        if status == 429:
+            headers = {}
+            retry_after = (exc.headers or {}).get("Retry-After") if hasattr(exc, "headers") else None
+            if retry_after:
+                headers["Retry-After"] = str(retry_after)
+            return JSONResponse({"detail": "Spotify rate limit reached. Try again shortly."}, status_code=429, headers=headers)
+        logger.warning("Spotify API error %s on %s", status, request.url.path)
+        return JSONResponse({"detail": f"Spotify API error ({status})."}, status_code=502 if status >= 500 else status)
+    except psycopg.Error as exc:
+        logger.warning("Database error on %s: %s", request.url.path, type(exc).__name__)
+        return JSONResponse({"detail": "Database temporarily unavailable."}, status_code=503)
+    except Exception as exc:
+        logger.warning("Unhandled error on %s: %s", request.url.path, type(exc).__name__)
+        return JSONResponse({"detail": "Internal server error."}, status_code=500)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -188,7 +241,13 @@ def me(authorization: str | None = Header(default=None, alias="Authorization")) 
     row = get_tokens(settings, spotify_user_id)
     if not row:
         raise HTTPException(status_code=404, detail="User not found.")
-    return {"spotify_user_id": row["spotify_user_id"], "display_name": row["display_name"]}
+    authorized_at = get_authorized_at(settings, spotify_user_id)
+    reauth_by = authorized_at + timedelta(days=REAUTH_AFTER_DAYS) if authorized_at else None
+    return {
+        "spotify_user_id": row["spotify_user_id"],
+        "display_name": row["display_name"],
+        "reauth_by": reauth_by.isoformat() if reauth_by else None,
+    }
 
 
 @app.get("/stats/overview")
@@ -246,11 +305,13 @@ class RunRequest(BaseModel):
     target_playlist_id: str | None = None
     target_playlist_name: str | None = None
     dry_run: bool = False
+    confirm_overwrite: bool = False
 
 
 class ArchiveStaleRequest(BaseModel):
     max_freshness_score: int = 30
     prefix: str = "[Archive]"
+    dry_run: bool = False
 
 
 @app.post("/run/vaulted")
@@ -262,7 +323,13 @@ def run_vaulted(
     sp, _ = get_spotify_client_for_user(settings, spotify_user_id)
     playlist_name = body.target_playlist_name if body and body.target_playlist_name else "_vaulted"
     playlist_id = body.target_playlist_id if body and body.target_playlist_id else None
-    result = run_vaulted_add(sp, playlist_name=playlist_name, playlist_id=playlist_id, dry_run=body.dry_run if body else False)
+    result = run_vaulted_add(
+        sp,
+        playlist_name=playlist_name,
+        playlist_id=playlist_id,
+        dry_run=body.dry_run if body else False,
+        confirm_overwrite=body.confirm_overwrite if body else False,
+    )
     return {"ok": True, "script": "vaulted_add", "result": result}
 
 
@@ -275,7 +342,13 @@ def run_liked(
     sp, _ = get_spotify_client_for_user(settings, spotify_user_id)
     playlist_name = body.target_playlist_name if body and body.target_playlist_name else "Liked Songs Mirror"
     playlist_id = body.target_playlist_id if body and body.target_playlist_id else None
-    result = run_liked_add(sp, playlist_name=playlist_name, playlist_id=playlist_id, dry_run=body.dry_run if body else False)
+    result = run_liked_add(
+        sp,
+        playlist_name=playlist_name,
+        playlist_id=playlist_id,
+        dry_run=body.dry_run if body else False,
+        confirm_overwrite=body.confirm_overwrite if body else False,
+    )
     return {"ok": True, "script": "liked_add", "result": result}
 
 
@@ -293,16 +366,6 @@ def stats_recently_played(
     spotify_user_id = _current_user_id(authorization)
     sp, _ = get_spotify_client_for_user(settings, spotify_user_id)
     data = get_recently_played(sp)
-    return {"ok": True, "data": data}
-
-
-@app.get("/stats/listening-pattern")
-def stats_listening_pattern(
-    authorization: str | None = Header(default=None, alias="Authorization"),
-) -> dict:
-    spotify_user_id = _current_user_id(authorization)
-    sp, _ = get_spotify_client_for_user(settings, spotify_user_id)
-    data = get_listening_pattern(sp)
     return {"ok": True, "data": data}
 
 
@@ -338,16 +401,6 @@ def stats_genre_breakdown(
     return {"ok": True, "data": data}
 
 
-@app.get("/stats/mood-timeline")
-def stats_mood_timeline(
-    authorization: str | None = Header(default=None, alias="Authorization"),
-) -> dict:
-    spotify_user_id = _current_user_id(authorization)
-    sp, _ = get_spotify_client_for_user(settings, spotify_user_id)
-    data = get_mood_timeline(sp)
-    return {"ok": True, "data": data}
-
-
 @app.get("/stats/playlist-freshness")
 def stats_playlist_freshness(
     authorization: str | None = Header(default=None, alias="Authorization"),
@@ -367,7 +420,9 @@ def run_archive_stale(
     sp, _ = get_spotify_client_for_user(settings, spotify_user_id)
     threshold = body.max_freshness_score if body else 30
     prefix = body.prefix if body else "[Archive]"
-    result = run_archive_stale_playlists(sp, max_freshness_score=threshold, prefix=prefix)
+    result = run_archive_stale_playlists(
+        sp, max_freshness_score=threshold, prefix=prefix, dry_run=body.dry_run if body else False
+    )
     return {"ok": True, "script": "archive_stale_playlists", "result": result}
 
 
@@ -417,13 +472,18 @@ def stats_listening(
     tz: str | None = None,
     authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> dict:
+    """Listening Explorer data. days=0 means all time; otherwise 7-3650 days."""
     spotify_user_id = _current_user_id(authorization)
-    days = max(7, min(days, 365))
+    days = 0 if days <= 0 else max(7, min(days, 3650))
     _collect_user(spotify_user_id)
+    zone = resolve_timezone(tz)
     now = datetime.now(timezone.utc)
-    since = now - timedelta(days=max(days, 30) + 2)
-    plays = fetch_plays(settings, spotify_user_id, since=since)
-    data = compute_listening_stats(plays, resolve_timezone(tz), now, days=days)
+    lookback = None if days == 0 else now - timedelta(days=max(days, 30) + 8)
+    data = compute_listening_stats(fetch_stat_rows(settings, spotify_user_id, since=lookback), zone, now, days=days)
+    if lookback is not None and data["streak_days"] >= max(days, 30):
+        # The streak may run past the fetched window; recount it from play dates alone.
+        moments = fetch_play_days(settings, spotify_user_id, now - timedelta(days=3650))
+        data["streak_days"] = compute_streak(play_dates(moments, zone), now.astimezone(zone).date())
     data["stored_plays"] = count_plays(settings, spotify_user_id)
     return {"ok": True, "data": data}
 
@@ -441,8 +501,14 @@ def import_streaming_history(
     spotify_user_id = _current_user_id(authorization)
     if len(body.entries) > IMPORT_MAX_ENTRIES_PER_REQUEST:
         raise HTTPException(status_code=413, detail=f"Send at most {IMPORT_MAX_ENTRIES_PER_REQUEST} entries per request.")
-    # Stop at the first collector-saved play so imported and collected plays never overlap.
-    cutoff = earliest_played_at(settings, spotify_user_id, source="recent")
-    plays = parse_extended_history(body.entries, before=cutoff)
+    plays = parse_extended_history(body.entries)
+    # Imported plays are exact, so they replace the collector's estimates for the same listens.
+    replaced = remove_recent_duplicates(settings, spotify_user_id, plays)
     inserted = insert_plays(settings, spotify_user_id, plays)
-    return {"ok": True, "received": len(body.entries), "music_plays": len(plays), "inserted": inserted}
+    return {
+        "ok": True,
+        "received": len(body.entries),
+        "music_plays": sum(1 for p in plays if p["ms_played"] >= 30_000),
+        "inserted": inserted,
+        "replaced_estimates": replaced,
+    }

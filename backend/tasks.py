@@ -2,7 +2,6 @@ import math
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
 import spotipy
 from spotipy.exceptions import SpotifyException
@@ -120,6 +119,42 @@ def _find_vaulted_playlist(playlists: list[dict], user_id: str) -> dict | None:
     return _find_owned_playlist_by_name(playlists, user_id, "_vaulted")
 
 
+AUTOMATION_PLAYLIST_NAMES = {"_vaulted", "liked songs mirror"}
+
+
+class OverwriteConfirmationRequired(Exception):
+    """Raised when an automation would rewrite a playlist that is not its managed playlist."""
+
+    def __init__(self, action: str, playlist_name: str, track_count: int):
+        super().__init__(f"{action} would rewrite '{playlist_name}' ({track_count} tracks).")
+        self.action = action
+        self.playlist_name = playlist_name
+        self.track_count = track_count
+
+
+def _is_automation_playlist(playlist: dict) -> bool:
+    """Playlists managed by these scripts (tagged or using a managed name) must never be archived."""
+    description = (playlist.get("description") or "").lower()
+    name = (playlist.get("name") or "").strip().casefold()
+    return "[spotipy:" in description or "spotipy:vaulted" in description or name in AUTOMATION_PLAYLIST_NAMES
+
+
+def _playlist_track_total(playlist: dict) -> int:
+    # Feb 2026 Dev Mode renames the playlist "tracks" object to "items"; accept both.
+    container = playlist.get("tracks") or playlist.get("items") or {}
+    return int(container.get("total") or 0) if isinstance(container, dict) else 0
+
+
+def _require_overwrite_confirmation(
+    playlist: dict | None, tag: str, action: str, confirm_overwrite: bool
+) -> None:
+    if confirm_overwrite or not playlist or _has_tag(playlist.get("description") or "", tag):
+        return
+    count = _playlist_track_total(playlist)
+    if count > 0:
+        raise OverwriteConfirmationRequired(action, playlist.get("name") or "playlist", count)
+
+
 def _is_excluded_playlist(playlist: dict) -> bool:
     description = (playlist.get("description") or "")
     return EXCLUDE_DESCRIPTION_FLAG in description
@@ -215,25 +250,22 @@ def _library_track_source(sp: spotipy.Spotify, user_id: str) -> dict:
     return _cache_set(cache_key, payload, ttl=180)
 
 
-def _playlist_last_added_at(sp: spotipy.Spotify, playlist_id: str, max_scan: int = 300) -> datetime | None:
-    latest: datetime | None = None
-    scanned = 0
-    results = _backoff(sp.playlist_tracks, playlist_id, fields="items(added_at),next", limit=100)
-    while results and scanned < max_scan:
-        for item in (results.get("items") or []):
-            dt = _parse_spotify_date((item or {}).get("added_at") or "")
-            if not dt:
-                continue
-            scanned += 1
-            if not latest or dt > latest:
-                latest = dt
-            if scanned >= max_scan:
-                break
-        if scanned >= max_scan or not results.get("next"):
-            break
-        results = _backoff(sp.next, results)
-    return latest
+def _playlist_last_added_at(sp: spotipy.Spotify, playlist_id: str, total: int) -> datetime | None:
+    """Latest added_at from the first and last pages.
 
+    Playlists grow by appending (newest at the end) or prepending (newest first), so reading
+    both ends finds recent activity without scanning thousands of items.
+    """
+    page = 50
+    offsets = [0] if total <= page else [0, total - page]
+    latest: datetime | None = None
+    for offset in offsets:
+        results = _backoff(sp.playlist_tracks, playlist_id, fields="items(added_at)", limit=page, offset=offset)
+        for item in (results or {}).get("items") or []:
+            dt = _parse_spotify_date((item or {}).get("added_at") or "")
+            if dt and (latest is None or dt > latest):
+                latest = dt
+    return latest
 
 def _freshness_score_from_days(days_since_activity: int) -> int:
     # 100 = very fresh, 0 = stale. Linear decay over one year.
@@ -532,82 +564,6 @@ def get_recently_played(sp: spotipy.Spotify) -> dict:
     return _cache_set(cache_key, payload, ttl=60)
 
 
-def get_listening_pattern(sp: spotipy.Spotify) -> dict:
-    me = _backoff(sp.me)
-    user_id = me["id"]
-    cache_key = f"listening_pattern:{user_id}"
-    cached = _cache_get(cache_key)
-    if cached:
-        return cached
-
-    # Primary source: recently played (requires user-read-recently-played scope).
-    items = []
-    source = "recently_played"
-    note = None
-    try:
-        # Pull multiple pages so the heatmap is less noisy than a single 50-item window.
-        results = _backoff(sp.current_user_recently_played, limit=50)
-        pages = 0
-        max_pages = 4  # up to ~200 events
-        while results and pages < max_pages:
-            items.extend((results or {}).get("items") or [])
-            next_url = (results or {}).get("next")
-            if not next_url:
-                break
-            results = _backoff(sp.next, results)
-            pages += 1
-    except SpotifyException as exc:
-        # Fallback when scope is missing or endpoint unavailable.
-        if exc.http_status in (401, 403):
-            source = "saved_tracks_added_at"
-            note = "Using liked-track added timestamps because recently played scope is unavailable."
-            items = []
-            saved = _backoff(sp.current_user_saved_tracks, limit=50, offset=0)
-            pages = 0
-            while saved and pages < 4:  # up to ~200 records for lightweight fallback
-                for it in (saved.get("items") or []):
-                    items.append({"played_at": (it or {}).get("added_at") or ""})
-                if not saved.get("next"):
-                    break
-                saved = _backoff(sp.next, saved)
-                pages += 1
-        else:
-            raise
-
-    day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    grid = [[0 for _ in range(24)] for _ in range(7)]
-    total_events = 0
-
-    local_tz = ZoneInfo("America/New_York")
-    for item in items:
-        played_at = (item or {}).get("played_at") or ""
-        dt = _parse_spotify_date(played_at)
-        if not dt:
-            continue
-        # Normalize to Eastern Time so dashboard displays in local U.S. time context.
-        dt_local = dt.astimezone(local_tz)
-        day_idx = dt_local.weekday()  # Monday=0
-        hour = dt_local.hour
-        grid[day_idx][hour] += 1
-        total_events += 1
-
-    max_cell = max((value for row in grid for value in row), default=0)
-    has_enough_data = total_events >= 20
-
-    payload = {
-        "source": source,
-        "note": note,
-        "timezone": "America/New_York",
-        "total_events": total_events,
-        "max_cell": max_cell,
-        "has_enough_data": has_enough_data,
-        "day_labels": day_names,
-        "hours": list(range(24)),
-        "grid": grid,
-    }
-    return _cache_set(cache_key, payload, ttl=120)
-
-
 def search_artists(sp: spotipy.Spotify, query: str, limit: int = 6) -> dict:
     if not (query or "").strip():
         return {"artists": []}
@@ -762,110 +718,6 @@ def get_genre_breakdown(sp: spotipy.Spotify) -> dict:
     return _cache_set(cache_key, payload, ttl=600)
 
 
-def get_mood_timeline(sp: spotipy.Spotify) -> dict:
-    me = _backoff(sp.me)
-    user_id = me["id"]
-    cache_key = f"mood_timeline:{user_id}"
-    cached = _cache_get(cache_key)
-    if cached:
-        return cached
-
-    timeline = []
-
-    def _release_year(track: dict) -> int | None:
-        album = (track or {}).get("album") or {}
-        date_s = (album.get("release_date") or "").strip()
-        if len(date_s) >= 4 and date_s[:4].isdigit():
-            return int(date_s[:4])
-        return None
-
-    def _proxy_point(time_range: str, tracks: list[dict]) -> dict:
-        if not tracks:
-            return {
-                "time_range": time_range,
-                "popularity": None,
-                "explicitness": None,
-                "freshness": None,
-                "length": None,
-            }
-
-        pop = [((t or {}).get("popularity") or 0) / 100 for t in tracks]
-        explicit = [1.0 if (t or {}).get("explicit") else 0.0 for t in tracks]
-        length = [min(((t or {}).get("duration_ms") or 0) / 360000, 1.0) for t in tracks]
-
-        now_year = datetime.now(timezone.utc).year
-        min_year = 1970
-        fresh_vals: list[float] = []
-        for t in tracks:
-            yr = _release_year(t)
-            if yr is None:
-                continue
-            fresh_vals.append(max(0.0, min((yr - min_year) / max(now_year - min_year, 1), 1.0)))
-
-        def _avg(vals: list[float]) -> float | None:
-            if not vals:
-                return None
-            return round(sum(vals) / len(vals), 3)
-
-        return {
-            "time_range": time_range,
-            "popularity": _avg(pop),
-            "explicitness": _avg(explicit),
-            "freshness": _avg(fresh_vals),
-            "length": _avg(length),
-        }
-
-    def _build_proxy_timeline() -> list[dict]:
-        proxy = []
-        for tr in ("short_term", "medium_term", "long_term"):
-            resp = _backoff(sp.current_user_top_tracks, time_range=tr, limit=25)
-            items = (resp.get("items") or [])
-            proxy.append(_proxy_point(tr, items))
-        return proxy
-
-    for time_range in ("short_term", "medium_term", "long_term"):
-        top_tracks_resp = _backoff(sp.current_user_top_tracks, time_range=time_range, limit=25)
-        track_ids = [t["id"] for t in (top_tracks_resp.get("items") or []) if t and t.get("id")]
-        if not track_ids:
-            timeline.append({"time_range": time_range, "energy": None, "valence": None, "danceability": None, "acousticness": None})
-            continue
-        try:
-            features_resp = _backoff(sp.audio_features, track_ids)
-        except SpotifyException as exc:
-            if exc.http_status in (400, 403):
-                payload = {
-                    "mode": "proxy",
-                    "timeline": [],
-                    "proxy_timeline": _build_proxy_timeline(),
-                    "error": "audio_features_unavailable",
-                }
-                return _cache_set(cache_key, payload, ttl=3600)
-            raise
-        valid = [f for f in (features_resp or []) if f]
-        if not valid:
-            timeline.append({"time_range": time_range, "energy": None, "valence": None, "danceability": None, "acousticness": None})
-            continue
-
-        def avg(key: str) -> float:
-            return round(sum(f[key] for f in valid) / len(valid), 3)
-
-        timeline.append({
-            "time_range": time_range,
-            "energy": avg("energy"),
-            "valence": avg("valence"),
-            "danceability": avg("danceability"),
-            "acousticness": avg("acousticness"),
-        })
-
-    payload = {
-        "mode": "audio_features",
-        "timeline": timeline,
-        "proxy_timeline": [],
-        "error": None,
-    }
-    return _cache_set(cache_key, payload, ttl=300)
-
-
 def get_playlist_freshness(sp: spotipy.Spotify) -> dict:
     me = _backoff(sp.me)
     user_id = me["id"]
@@ -886,10 +738,10 @@ def get_playlist_freshness(sp: spotipy.Spotify) -> dict:
             continue
         name = p.get("name") or ""
         description = p.get("description") or ""
-        track_total = int(((p.get("tracks") or {}).get("total") or 0))
+        track_total = _playlist_track_total(p)
         images = p.get("images") or []
         image_url = ((images[0] or {}).get("url")) if images else None
-        last_added = _playlist_last_added_at(sp, pid, max_scan=300)
+        last_added = _playlist_last_added_at(sp, pid, track_total)
         if last_added:
             days_since = max(0, (now - last_added).days)
             freshness_score = _freshness_score_from_days(days_since)
@@ -912,6 +764,7 @@ def get_playlist_freshness(sp: spotipy.Spotify) -> dict:
                 "spotify_url": f"https://open.spotify.com/playlist/{pid}",
                 "is_vaulted_tagged": _has_vaulted_marker(description),
                 "is_liked_tagged": LIKED_TAG.lower() in description.lower(),
+                "is_automation": _is_automation_playlist(p),
             }
         )
 
@@ -930,50 +783,63 @@ def run_archive_stale_playlists(
     sp: spotipy.Spotify,
     max_freshness_score: int = 30,
     prefix: str = "[Archive]",
+    dry_run: bool = False,
 ) -> dict:
+    """Rename stale owned playlists with an archive prefix. dry_run lists them without renaming.
+
+    Automation playlists (vault, liked mirror, monthly picks) are never archived.
+    """
     me = _backoff(sp.me)
     user_id = me["id"]
     freshness = get_playlist_freshness(sp)
     candidates = freshness.get("playlists") or []
     threshold = max(0, min(int(max_freshness_score), 100))
     archive_prefix = (prefix or "[Archive]").strip()
-    archived: list[dict] = []
+    selected: list[dict] = []
+    protected: list[str] = []
 
     for pl in candidates:
         if pl.get("freshness_score", 101) > threshold:
             continue
         name = (pl.get("name") or "").strip()
-        if not name or name.startswith(archive_prefix):
-            continue
         pid = pl.get("id")
-        if not pid:
+        if not name or not pid or name.startswith(archive_prefix):
             continue
-        new_name = f"{archive_prefix} {name}".strip()
-        _backoff(sp.playlist_change_details, playlist_id=pid, name=new_name)
-        archived.append(
+        if pl.get("is_automation"):
+            protected.append(name)
+            continue
+        selected.append(
             {
                 "id": pid,
                 "old_name": name,
-                "new_name": new_name,
+                "new_name": f"{archive_prefix} {name}".strip(),
                 "freshness_score": pl.get("freshness_score"),
+                "days_since_activity": pl.get("days_since_activity"),
             }
         )
 
-    # Clear freshness cache so UI reflects archive names quickly.
-    _CACHE.pop(f"playlist_freshness:{user_id}", None)
+    if not dry_run:
+        for item in selected:
+            _backoff(sp.playlist_change_details, playlist_id=item["id"], name=item["new_name"])
+        # Clear freshness cache so UI reflects archive names quickly.
+        _CACHE.pop(f"playlist_freshness:{user_id}", None)
+
     return {
+        "dry_run": dry_run,
         "threshold": threshold,
         "prefix": archive_prefix,
-        "archived_count": len(archived),
-        "archived": archived,
+        "archived_count": 0 if dry_run else len(selected),
+        "archived": [] if dry_run else selected,
+        "would_archive": selected if dry_run else [],
+        "protected": protected,
     }
-
 
 def run_vaulted_add(
     sp: spotipy.Spotify,
     playlist_name: str = "_vaulted",
     playlist_id: str | None = None,
     dry_run: bool = False,
+    confirm_overwrite: bool = False,
 ) -> dict:
     me = _backoff(sp.me)
     user_id = me["id"]
@@ -984,6 +850,10 @@ def run_vaulted_add(
         existing_playlist = _find_playlist_by_tag(playlists, user_id, VAULTED_TAG)
     if not existing_playlist:
         existing_playlist = _find_owned_playlist_by_name(playlists, user_id, playlist_name)
+
+    if not dry_run and playlist_id:
+        explicit = _find_owned_playlist_by_id(playlists, user_id, playlist_id)
+        _require_overwrite_confirmation(explicit, VAULTED_TAG, "Vaulted Add", confirm_overwrite)
 
     if dry_run:
         # Read-only preview: only GET-style calls below; no mutation methods are touched.
@@ -1098,6 +968,7 @@ def run_liked_add(
     playlist_name: str = "Liked Songs Mirror",
     playlist_id: str | None = None,
     dry_run: bool = False,
+    confirm_overwrite: bool = False,
 ) -> dict:
     me = _backoff(sp.me)
     user_id = me["id"]
@@ -1125,6 +996,9 @@ def run_liked_add(
             "total_tracks": len(desired_p),
             "tag": LIKED_TAG,
         }
+    if playlist_id and not confirm_overwrite:
+        explicit = _find_owned_playlist_by_id(_all_user_playlists(sp), user_id, playlist_id)
+        _require_overwrite_confirmation(explicit, LIKED_TAG, "Liked Songs Mirror", confirm_overwrite)
     playlist = _get_or_create_playlist(
         sp,
         user_id,

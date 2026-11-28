@@ -2,6 +2,50 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
 const SESSION_STORAGE_KEY = "spotify_session_token";
 export type TimeRange = "short_term" | "medium_term" | "long_term";
 
+export const RECONNECT_EVENT = "spotify:reconnect-required";
+
+/** Error with the backend's JSON fields (reconnect_required, confirm_required, playlist details). */
+export class ApiError extends Error {
+  status: number;
+  reconnectRequired: boolean;
+  confirmRequired: boolean;
+  playlistName?: string;
+  trackCount?: number;
+
+  constructor(status: number, body: Record<string, unknown>, fallback: string) {
+    super(typeof body.detail === "string" && body.detail ? body.detail : fallback);
+    this.status = status;
+    this.reconnectRequired = body.reconnect_required === true;
+    this.confirmRequired = body.confirm_required === true;
+    this.playlistName = typeof body.playlist_name === "string" ? body.playlist_name : undefined;
+    this.trackCount = typeof body.track_count === "number" ? body.track_count : undefined;
+  }
+}
+
+/** fetch() that announces expired Spotify sign-ins so the layout can show one Reconnect banner. */
+async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+  const resp = await fetch(input, init);
+  if (resp.status === 401) {
+    try {
+      const body = await resp.clone().json();
+      if (body?.reconnect_required) window.dispatchEvent(new Event(RECONNECT_EVENT));
+    } catch {
+      // Non-JSON 401 (e.g. a revoked site session); callers handle it.
+    }
+  }
+  return resp;
+}
+
+async function toApiError(resp: Response, fallback: string): Promise<ApiError> {
+  let body: Record<string, unknown> = {};
+  try {
+    body = await resp.json();
+  } catch {
+    // Body was not JSON; keep the fallback message.
+  }
+  return new ApiError(resp.status, body, fallback);
+}
+
 export function getApiBaseUrl(): string {
   return API_BASE;
 }
@@ -25,7 +69,7 @@ export async function logoutSession(): Promise<void> {
   if (!token) return;
   if (!API_BASE) throw new Error("Backend URL is not configured; the server session could not be revoked.");
 
-  const resp = await fetch(`${API_BASE}/logout`, {
+  const resp = await apiFetch(`${API_BASE}/logout`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -41,25 +85,23 @@ export function getSpotifyLoginUrl(): string {
   return `${API_BASE}/auth/login?return_to=${encodeURIComponent(returnTo)}`;
 }
 
-export async function fetchMe(): Promise<{ spotify_user_id: string; display_name: string }> {
+export async function fetchMe(): Promise<{ spotify_user_id: string; display_name: string; reauth_by: string | null }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/me`, {
+  const resp = await apiFetch(`${API_BASE}/me`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch profile: ${resp.status}`);
-  }
+  if (!resp.ok) throw await toApiError(resp, `Failed to fetch profile: ${resp.status}`);
   return resp.json();
 }
 
 export async function runScript(
   script: "vaulted" | "liked",
-  payload?: { target_playlist_id?: string; target_playlist_name?: string },
+  payload?: { target_playlist_id?: string; target_playlist_name?: string; confirm_overwrite?: boolean },
   dryRun = false,
 ): Promise<unknown> {
   const token = getSessionToken();
   const path = script === "vaulted" ? "/run/vaulted" : "/run/liked";
-  const resp = await fetch(`${API_BASE}${path}`, {
+  const resp = await apiFetch(`${API_BASE}${path}`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -67,10 +109,7 @@ export async function runScript(
     },
     body: JSON.stringify({ ...(payload || {}), dry_run: dryRun }),
   });
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(text || `Run failed: ${resp.status}`);
-  }
+  if (!resp.ok) throw await toApiError(resp, `Run failed: ${resp.status}`);
   return resp.json();
 }
 
@@ -95,7 +134,7 @@ export async function fetchAutomationTargets(): Promise<{
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/automation/targets`, {
+  const resp = await apiFetch(`${API_BASE}/automation/targets`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (resp.status === 404) {
@@ -156,7 +195,7 @@ export async function fetchOverviewStats(timeRange: TimeRange): Promise<{
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/stats/overview?time_range=${encodeURIComponent(timeRange)}`, {
+  const resp = await apiFetch(`${API_BASE}/stats/overview?time_range=${encodeURIComponent(timeRange)}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) {
@@ -190,7 +229,7 @@ export async function fetchTopStats(timeRange: TimeRange): Promise<{
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/stats/top?time_range=${encodeURIComponent(timeRange)}`, {
+  const resp = await apiFetch(`${API_BASE}/stats/top?time_range=${encodeURIComponent(timeRange)}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) {
@@ -225,7 +264,7 @@ export async function fetchTrackLongevity(): Promise<{
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/stats/track-longevity`, {
+  const resp = await apiFetch(`${API_BASE}/stats/track-longevity`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) throw new Error(`Track longevity fetch failed: ${resp.status}`);
@@ -252,7 +291,7 @@ export async function fetchGenrePlaylistRecommendations(timeRange: TimeRange): P
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/recommendations/genre-playlists?time_range=${encodeURIComponent(timeRange)}`, {
+  const resp = await apiFetch(`${API_BASE}/recommendations/genre-playlists?time_range=${encodeURIComponent(timeRange)}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) {
@@ -278,32 +317,10 @@ export async function fetchRecentlyPlayed(): Promise<{
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/stats/recently-played`, {
+  const resp = await apiFetch(`${API_BASE}/stats/recently-played`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) throw new Error(`Recently played fetch failed: ${resp.status}`);
-  return resp.json();
-}
-
-export async function fetchListeningPattern(): Promise<{
-  ok: boolean;
-  data: {
-    source: "recently_played" | "saved_tracks_added_at";
-    note: string | null;
-    timezone: string;
-    total_events: number;
-    max_cell: number;
-    has_enough_data: boolean;
-    day_labels: string[];
-    hours: number[];
-    grid: number[][];
-  };
-}> {
-  const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/stats/listening-pattern`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!resp.ok) throw new Error(`Listening pattern fetch failed: ${resp.status}`);
   return resp.json();
 }
 
@@ -320,7 +337,7 @@ export async function searchArtists(q: string): Promise<{
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/search/artists?q=${encodeURIComponent(q)}`, {
+  const resp = await apiFetch(`${API_BASE}/search/artists?q=${encodeURIComponent(q)}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) throw new Error(`Artist search failed: ${resp.status}`);
@@ -348,7 +365,7 @@ export async function fetchArtistCatalog(artistId: string): Promise<{
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/stats/artist-catalog?artist_id=${encodeURIComponent(artistId)}`, {
+  const resp = await apiFetch(`${API_BASE}/stats/artist-catalog?artist_id=${encodeURIComponent(artistId)}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) throw new Error(`Artist catalog fetch failed: ${resp.status}`);
@@ -364,39 +381,10 @@ export async function fetchGenreBreakdown(): Promise<{
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/stats/genre-breakdown`, {
+  const resp = await apiFetch(`${API_BASE}/stats/genre-breakdown`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) throw new Error(`Genre breakdown fetch failed: ${resp.status}`);
-  return resp.json();
-}
-
-export async function fetchMoodTimeline(): Promise<{
-  ok: boolean;
-  data: {
-    mode: "audio_features" | "proxy";
-    timeline: Array<{
-      time_range: TimeRange;
-      energy: number | null;
-      valence: number | null;
-      danceability: number | null;
-      acousticness: number | null;
-    }>;
-    proxy_timeline: Array<{
-      time_range: TimeRange;
-      popularity: number | null;
-      explicitness: number | null;
-      freshness: number | null;
-      length: number | null;
-    }>;
-    error: string | null;
-  };
-}> {
-  const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/stats/mood-timeline`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!resp.ok) throw new Error(`Mood timeline fetch failed: ${resp.status}`);
   return resp.json();
 }
 
@@ -415,6 +403,7 @@ export async function fetchPlaylistFreshness(): Promise<{
       spotify_url: string;
       is_vaulted_tagged: boolean;
       is_liked_tagged: boolean;
+      is_automation: boolean;
     }>;
     scoring: {
       method: string;
@@ -423,44 +412,49 @@ export async function fetchPlaylistFreshness(): Promise<{
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/stats/playlist-freshness`, {
+  const resp = await apiFetch(`${API_BASE}/stats/playlist-freshness`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) throw new Error(`Playlist freshness fetch failed: ${resp.status}`);
   return resp.json();
 }
 
+export type ArchiveItem = {
+  id: string;
+  old_name: string;
+  new_name: string;
+  freshness_score: number;
+  days_since_activity?: number;
+};
+
+/** Archive stale playlists. dryRun returns the would-be list without renaming anything. */
 export async function runArchiveStale(
   maxFreshnessScore: number,
   prefix = "[Archive]",
+  dryRun = false,
 ): Promise<{
   ok: boolean;
   script: string;
   result: {
+    dry_run: boolean;
     threshold: number;
     prefix: string;
     archived_count: number;
-    archived: Array<{
-      id: string;
-      old_name: string;
-      new_name: string;
-      freshness_score: number;
-    }>;
+    archived: ArchiveItem[];
+    would_archive: ArchiveItem[];
+    protected: string[];
   };
 }> {
   const token = getSessionToken();
-  const resp = await fetch(`${API_BASE}/run/archive-stale`, {
+  const resp = await apiFetch(`${API_BASE}/run/archive-stale`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ max_freshness_score: maxFreshnessScore, prefix }),
+    body: JSON.stringify({ max_freshness_score: maxFreshnessScore, prefix, dry_run: dryRun }),
   });
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(text || `Archive stale run failed: ${resp.status}`);
-  }
+  if (!resp.ok) throw await toApiError(resp, `Archive stale run failed: ${resp.status}`);
   return resp.json();
 }
 
@@ -487,6 +481,7 @@ export function captureSessionTokenFromUrl(): boolean {
 export type ListeningStats = {
   timezone: string;
   days: number;
+  granularity: "day" | "week" | "month";
   totals: {
     today_minutes: number;
     week_minutes: number;
@@ -494,6 +489,8 @@ export type ListeningStats = {
     week_change: number | null;
     month_minutes: number;
     week_plays: number;
+    month_plays: number;
+    tracked_days: number;
     window_minutes: number;
     window_plays: number;
     daily_average_minutes: number;
@@ -515,12 +512,10 @@ export async function fetchListeningStats(days = 30): Promise<ListeningStats> {
   const token = getSessionToken();
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "America/New_York";
   const params = new URLSearchParams({ days: String(days), tz });
-  const resp = await fetch(`${API_BASE}/stats/listening?${params}`, {
+  const resp = await apiFetch(`${API_BASE}/stats/listening?${params}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch listening stats: ${resp.status}`);
-  }
+  if (!resp.ok) throw await toApiError(resp, `Failed to fetch listening stats: ${resp.status}`);
   return (await resp.json()).data;
 }
 
@@ -530,7 +525,7 @@ const IMPORT_CHUNK_SIZE = 5000;
 export async function importStreamingHistory(
   files: File[],
   onProgress: (done: number, total: number) => void,
-): Promise<{ received: number; musicPlays: number; inserted: number }> {
+): Promise<{ received: number; musicPlays: number; inserted: number; replaced: number }> {
   const token = getSessionToken();
   const entries: unknown[] = [];
   for (const file of files) {
@@ -538,18 +533,19 @@ export async function importStreamingHistory(
     if (!Array.isArray(parsed)) throw new Error(`${file.name} is not a Spotify streaming history file.`);
     entries.push(...parsed);
   }
-  const totals = { received: 0, musicPlays: 0, inserted: 0 };
+  const totals = { received: 0, musicPlays: 0, inserted: 0, replaced: 0 };
   for (let start = 0; start < entries.length; start += IMPORT_CHUNK_SIZE) {
-    const resp = await fetch(`${API_BASE}/import/streaming-history`, {
+    const resp = await apiFetch(`${API_BASE}/import/streaming-history`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ entries: entries.slice(start, start + IMPORT_CHUNK_SIZE) }),
     });
-    if (!resp.ok) throw new Error((await resp.text()) || `Import failed: ${resp.status}`);
+    if (!resp.ok) throw await toApiError(resp, `Import failed: ${resp.status}`);
     const data = await resp.json();
     totals.received += data.received;
     totals.musicPlays += data.music_plays;
     totals.inserted += data.inserted;
+    totals.replaced += data.replaced_estimates || 0;
     onProgress(Math.min(start + IMPORT_CHUNK_SIZE, entries.length), entries.length);
   }
   return totals;

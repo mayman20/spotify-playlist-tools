@@ -1,6 +1,6 @@
 import sqlite3
 from base64 import urlsafe_b64encode
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
 import psycopg
@@ -95,6 +95,9 @@ def init_db(settings: Settings) -> None:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(spotify_user_tokens)")}
             if "session_key_hash" not in columns:
                 conn.execute("ALTER TABLE spotify_user_tokens ADD COLUMN session_key_hash TEXT")
+            if "authorized_at" not in columns:
+                conn.execute("ALTER TABLE spotify_user_tokens ADD COLUMN authorized_at TEXT")
+            conn.execute("UPDATE spotify_user_tokens SET authorized_at = updated_at WHERE authorized_at IS NULL")
     else:
         with psycopg.connect(settings.database_url) as conn:
             with conn.cursor() as cur:
@@ -114,6 +117,9 @@ def init_db(settings: Settings) -> None:
                 cur.execute(
                     "ALTER TABLE spotify_user_tokens ADD COLUMN IF NOT EXISTS session_key_hash TEXT"
                 )
+                # Spotify refresh tokens expire 6 months after the original sign-in (July 2026 policy).
+                cur.execute("ALTER TABLE spotify_user_tokens ADD COLUMN IF NOT EXISTS authorized_at TIMESTAMPTZ")
+                cur.execute("UPDATE spotify_user_tokens SET authorized_at = updated_at WHERE authorized_at IS NULL")
                 conn.commit()
 
     _migrate_legacy_plaintext_tokens(settings)
@@ -231,5 +237,43 @@ def delete_tokens(settings: Settings, spotify_user_id: str) -> None:
                 conn.commit()
 
 
-def is_expired(expires_at: datetime) -> bool:
-    return expires_at <= datetime.now(timezone.utc)
+def is_expired(expires_at: datetime, skew_seconds: int = 300) -> bool:
+    """True when the access token expires within skew_seconds, so long jobs do not 401 mid-run."""
+    return expires_at <= datetime.now(timezone.utc) + timedelta(seconds=skew_seconds)
+
+
+def mark_authorized(settings: Settings, spotify_user_id: str) -> None:
+    """Record a fresh Spotify sign-in; refresh tokens expire 6 months after this."""
+    now = datetime.now(timezone.utc)
+    if _use_sqlite(settings):
+        with sqlite3.connect(_sqlite_path(settings)) as conn:
+            conn.execute(
+                "UPDATE spotify_user_tokens SET authorized_at = ? WHERE spotify_user_id = ?",
+                (now.isoformat(), spotify_user_id),
+            )
+        return
+    with psycopg.connect(settings.database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE spotify_user_tokens SET authorized_at = %s WHERE spotify_user_id = %s",
+                (now, spotify_user_id),
+            )
+            conn.commit()
+
+
+def get_authorized_at(settings: Settings, spotify_user_id: str) -> datetime | None:
+    if _use_sqlite(settings):
+        with sqlite3.connect(_sqlite_path(settings)) as conn:
+            row = conn.execute(
+                "SELECT authorized_at FROM spotify_user_tokens WHERE spotify_user_id = ?", (spotify_user_id,)
+            ).fetchone()
+        value = row[0] if row else None
+        if not value:
+            return None
+        dt = datetime.fromisoformat(str(value).replace(" ", "T"))
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+    with psycopg.connect(settings.database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT authorized_at FROM spotify_user_tokens WHERE spotify_user_id = %s", (spotify_user_id,))
+            row = cur.fetchone()
+    return row[0] if row else None

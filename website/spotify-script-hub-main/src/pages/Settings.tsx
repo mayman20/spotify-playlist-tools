@@ -29,12 +29,19 @@ export default function Settings() {
   }, [apiBase]);
 
   const disconnect = async () => {
+    if (!getSessionToken()) {
+      toast({ title: "Not connected", description: "This browser has no Spotify session to disconnect." });
+      return;
+    }
     setDisconnecting(true);
     try {
       await logoutSession();
       clearSessionToken();
       setProfile(null);
-      toast({ title: "Disconnected", description: "Server authorization revoked and this browser session cleared." });
+      toast({
+        title: "Disconnected",
+        description: "Server authorization revoked and this browser session cleared. Hourly play tracking stops until you sign in again.",
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : "The server could not revoke this session.";
       toast({
@@ -85,9 +92,13 @@ export default function Settings() {
           <Separator />
 
           <div className="flex gap-2">
-            <Button asChild disabled={!apiBase}>
-              <a href={loginUrl}>Login with Spotify</a>
-            </Button>
+            {apiBase ? (
+              <Button asChild>
+                <a href={loginUrl}>Login with Spotify</a>
+              </Button>
+            ) : (
+              <Button disabled>Login with Spotify</Button>
+            )}
             <Button variant="destructive" onClick={disconnect} disabled={disconnecting}>
               <LogOut className="h-4 w-4 mr-2" /> {disconnecting ? "Disconnecting..." : "Disconnect"}
             </Button>
@@ -108,12 +119,12 @@ export default function Settings() {
         </CardHeader>
         <CardContent className="space-y-2 text-sm text-muted-foreground">
           <div className="flex justify-between">
-            <span>App Version</span>
-            <span className="font-mono">1.1.0</span>
+            <span>Build</span>
+            <span className="font-mono">{__APP_BUILD__}</span>
           </div>
-          <div className="flex justify-between">
-            <span>Execution Mode</span>
-            <span className="font-mono">Backend API</span>
+          <div className="flex justify-between gap-4">
+            <span>Backend</span>
+            <span className="truncate font-mono">{apiBase ? new URL(apiBase).host : "not configured"}</span>
           </div>
         </CardContent>
       </Card>

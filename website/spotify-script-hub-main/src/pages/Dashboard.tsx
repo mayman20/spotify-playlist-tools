@@ -158,7 +158,7 @@ const RANGE_BADGE_LABELS: Record<"short_term" | "medium_term" | "long_term", str
 // ── Component ──────────────────────────────────────────────────────────────
 
 export default function Dashboard() {
-  const { user } = useCurrentUser();
+  const { user, loading: loadingUser } = useCurrentUser();
   const [timeRange, setTimeRange] = useState<TimeRange>("short_term");
 
   // Core stats
@@ -333,7 +333,9 @@ export default function Dashboard() {
           <p className="text-muted-foreground">
             {user
               ? "Quick stats from your Spotify account."
-              : "Connect your Spotify account in Settings to load dashboard stats."}
+              : loadingUser
+                ? "Loading your account..."
+                : "Connect your Spotify account in Settings to load dashboard stats."}
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
@@ -538,7 +540,7 @@ export default function Dashboard() {
               </CardHeader>
               <CardContent>
                 {loadingGenreBreakdown ? (
-                  <p className="text-sm text-muted-foreground">Scanning liked songs...</p>
+                  <p className="text-sm text-muted-foreground">Scanning your library...</p>
                 ) : genreBreakdown?.genres?.length ? (
                   <ResponsiveContainer width="100%" height={260}>
                     <PieChart>
@@ -646,7 +648,7 @@ export default function Dashboard() {
                   <div className="flex items-center gap-4 flex-wrap">
                     <div>
                       <p className="text-2xl font-bold">{catalogData.pct}%</p>
-                      <p className="text-xs text-muted-foreground">of studio albums saved</p>
+                      <p className="text-xs text-muted-foreground">of studio-album tracks saved</p>
                     </div>
                     <div className="text-sm text-muted-foreground space-y-0.5">
                       <p>{catalogData.saved_albums} / {catalogData.total_albums} albums</p>

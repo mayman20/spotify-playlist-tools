@@ -1,3 +1,5 @@
+import threading
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
@@ -5,7 +7,7 @@ import httpx
 import spotipy
 
 from .config import Settings
-from .db import get_tokens, is_expired, upsert_tokens
+from .db import get_tokens, is_expired, mark_authorized, upsert_tokens
 from .security import hash_session_key, new_session_key
 
 
@@ -30,7 +32,6 @@ def build_authorize_url(settings: Settings, state: str) -> str:
         "redirect_uri": settings.spotify_redirect_uri,
         "scope": SCOPES,
         "state": state,
-        "show_dialog": "true",
     }
     return f"{AUTHORIZE_URL}?{urlencode(params)}"
 
@@ -90,32 +91,52 @@ def store_login_tokens(settings: Settings, token_data: dict) -> dict:
         expires_at=expires_at,
         session_key_hash=hash_session_key(session_key),
     )
+    mark_authorized(settings, spotify_user_id)
     return {"spotify_user_id": spotify_user_id, "display_name": display_name, "session_key": session_key}
+
+
+class ReconnectRequired(Exception):
+    """The stored Spotify grant no longer works (revoked, or past Spotify's 6-month limit)."""
+
+
+_refresh_locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
 
 
 def get_spotify_client_for_user(settings: Settings, spotify_user_id: str) -> tuple[spotipy.Spotify, dict]:
     row = get_tokens(settings, spotify_user_id)
     if not row:
-        raise ValueError("No stored Spotify tokens for user.")
+        raise ReconnectRequired("No stored Spotify tokens for user.")
+    if not is_expired(row["expires_at"]):
+        return spotipy.Spotify(auth=row["access_token"]), row
 
-    access_token = row["access_token"]
-    refresh_token = row["refresh_token"]
-    expires_at = row["expires_at"]
+    # One refresh per user at a time; concurrent dashboard requests reuse the winner's token.
+    with _refresh_locks[spotify_user_id]:
+        row = get_tokens(settings, spotify_user_id)
+        if not row or not row["refresh_token"]:
+            raise ReconnectRequired("No stored Spotify tokens for user.")
+        if not is_expired(row["expires_at"]):
+            return spotipy.Spotify(auth=row["access_token"]), row
+        return _refresh_and_store(settings, row)
 
-    if is_expired(expires_at):
-        refreshed = refresh_access_token(settings, refresh_token)
-        access_token = refreshed["access_token"]
-        refresh_token = refreshed.get("refresh_token", refresh_token)
-        expires_in = int(refreshed.get("expires_in", 3600))
-        new_expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
-        upsert_tokens(
-            settings=settings,
-            spotify_user_id=row["spotify_user_id"],
-            display_name=row["display_name"] or row["spotify_user_id"],
-            access_token=access_token,
-            refresh_token=refresh_token,
-            expires_at=new_expires_at,
-            session_key_hash=row.get("session_key_hash"),
-        )
 
+def _refresh_and_store(settings: Settings, row: dict) -> tuple[spotipy.Spotify, dict]:
+    try:
+        refreshed = refresh_access_token(settings, row["refresh_token"])
+    except httpx.HTTPStatusError as exc:
+        # 400 invalid_grant: revoked, or Spotify's 6-month refresh-token limit. Retrying cannot help.
+        if exc.response.status_code in (400, 401):
+            raise ReconnectRequired("Spotify sign-in expired.") from exc
+        raise
+    access_token = refreshed["access_token"]
+    refresh_token = refreshed.get("refresh_token") or row["refresh_token"]
+    expires_in = int(refreshed.get("expires_in", 3600))
+    upsert_tokens(
+        settings=settings,
+        spotify_user_id=row["spotify_user_id"],
+        display_name=row["display_name"] or row["spotify_user_id"],
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in),
+        session_key_hash=row.get("session_key_hash"),
+    )
     return spotipy.Spotify(auth=access_token), row

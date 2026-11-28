@@ -10,6 +10,10 @@ export default defineConfig(({ mode }) => {
 
   return {
     base,
+    define: {
+      // Short commit of the deployed build (GitHub Actions sets GITHUB_SHA); "local" otherwise.
+      __APP_BUILD__: JSON.stringify((process.env.GITHUB_SHA || "local").slice(0, 7)),
+    },
     server: {
       host: "::",
       port: 8080,

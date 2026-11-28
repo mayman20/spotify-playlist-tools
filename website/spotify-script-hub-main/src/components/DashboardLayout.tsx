@@ -3,9 +3,10 @@ import { AppSidebar } from "@/components/AppSidebar";
 import { Outlet } from "react-router-dom";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useCurrentUser } from "@/hooks/use-current-user";
+import { StatusBanners } from "@/components/StatusBanners";
 
 export function DashboardLayout() {
-  const { user, loading } = useCurrentUser();
+  const { user, loading, needsReconnect } = useCurrentUser();
   const name = loading ? "Loading..." : user?.display_name || "Not Connected";
   const fallback = (user?.display_name || "NC").slice(0, 2).toUpperCase();
 
@@ -24,6 +25,7 @@ export function DashboardLayout() {
               </Avatar>
             </div>
           </header>
+          <StatusBanners loading={loading} needsReconnect={needsReconnect} reauthBy={user?.reauth_by} />
           <main className="flex-1 p-3 sm:p-4 lg:p-6 overflow-auto">
             <Outlet />
           </main>

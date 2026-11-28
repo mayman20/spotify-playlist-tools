@@ -10,7 +10,17 @@ import { ArrowLeft, Play, Eye } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Separator } from "@/components/ui/separator";
 import { toast } from "@/components/ui/use-toast";
-import { fetchAutomationTargets, getSessionToken, runScript } from "@/lib/api";
+import { ApiError, fetchAutomationTargets, getSessionToken, runScript } from "@/lib/api";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { finishLocalRun, startLocalRun } from "@/lib/run-history";
 
 export default function ScriptDetail() {
@@ -18,6 +28,7 @@ export default function ScriptDetail() {
   const script = scripts.find((s) => s.id === scriptId);
   const [isRunning, setIsRunning] = useState(false);
   const [dryRun, setDryRun] = useState(false);
+  const [pendingOverwrite, setPendingOverwrite] = useState<{ name: string; count: number } | null>(null);
   const [lastRunAt, setLastRunAt] = useState<string>("");
   const [lastActionWasPreview, setLastActionWasPreview] = useState(false);
   const [lastOutput, setLastOutput] = useState<string>("");
@@ -45,7 +56,7 @@ export default function ScriptDetail() {
         const targets = data.targets;
         const selectedTarget = scriptId === "liked-songs-mirror" ? targets.liked : targets.vaulted;
         const options: Array<{ value: string; label: string }> = [
-          { value: "create_new", label: "Create New" },
+          { value: "create_new", label: "Managed playlist (find or create)" },
           ...targets.playlists
             .filter((p) => p.id && p.name)
             .map((p) => ({ value: `id:${p.id}`, label: p.name })),
@@ -88,7 +99,7 @@ export default function ScriptDetail() {
     );
   }
 
-  const handleRun = (previewOnly = false) => {
+  const handleRun = (previewOnly = false, confirmOverwrite = false) => {
     const isPreview = previewOnly || dryRun;
     if (!isEnabled) {
       toast({
@@ -120,7 +131,7 @@ export default function ScriptDetail() {
     setLastOutput("");
     setLastActionWasPreview(isPreview);
     const localRunId = isPreview ? undefined : startLocalRun(scriptId || script.id, script.name);
-    let payload: { target_playlist_id?: string; target_playlist_name?: string } | undefined;
+    let payload: { target_playlist_id?: string; target_playlist_name?: string; confirm_overwrite?: boolean } | undefined;
     if (usesTargetSelection && targetPlaylistSelection !== "create_new") {
       if (targetPlaylistSelection.startsWith("id:")) {
         payload = { target_playlist_id: targetPlaylistSelection.slice(3) };
@@ -128,6 +139,7 @@ export default function ScriptDetail() {
         payload = { target_playlist_name: targetPlaylistSelection.slice(5) };
       }
     }
+    if (confirmOverwrite) payload = { ...(payload || {}), confirm_overwrite: true };
 
     runScript(runnableScript, payload, isPreview)
       .then((data) => {
@@ -141,6 +153,12 @@ export default function ScriptDetail() {
         });
       })
       .catch((err: unknown) => {
+        if (err instanceof ApiError && err.confirmRequired) {
+          // The backend refused to rewrite a playlist it does not manage; ask first.
+          if (localRunId) finishLocalRun(localRunId, "failed", "Waiting for overwrite confirmation.");
+          setPendingOverwrite({ name: err.playlistName || "this playlist", count: err.trackCount || 0 });
+          return;
+        }
         const msg = err instanceof Error ? err.message : "Failed to dispatch workflow.";
         setLastRunAt(new Date().toISOString());
         setLastError(msg);
@@ -316,6 +334,29 @@ export default function ScriptDetail() {
           </div>
         </CardContent>
       </Card>
+      <AlertDialog open={pendingOverwrite !== null} onOpenChange={(open) => !open && setPendingOverwrite(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Rewrite "{pendingOverwrite?.name}"?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This playlist is not managed by {script.name} and has {pendingOverwrite?.count.toLocaleString()} tracks.
+              Running will replace or remove its tracks, and Spotify has no undo. Pick "Managed playlist" instead to
+              keep it safe.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                setPendingOverwrite(null);
+                handleRun(false, true);
+              }}
+            >
+              Rewrite it
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

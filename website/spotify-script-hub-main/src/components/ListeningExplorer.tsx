@@ -7,7 +7,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { fetchListeningStats, importStreamingHistory, type ListeningStats } from "@/lib/api";
 
-const RANGES = [7, 30, 90] as const;
+const RANGES = [
+  { days: 7, label: "7d" },
+  { days: 30, label: "30d" },
+  { days: 90, label: "90d" },
+  { days: 365, label: "1y" },
+  { days: 0, label: "All" },
+] as const;
 
 function formatMinutes(minutes: number): string {
   if (minutes < 60) return `${Math.round(minutes)} min`;
@@ -122,7 +128,8 @@ function HistoryImport({ onDone }: { onDone: () => void }) {
         setStatus(`Importing ${done.toLocaleString()} of ${total.toLocaleString()} entries...`),
       );
       setStatus(
-        `Imported ${result.inserted.toLocaleString()} new plays (${result.musicPlays.toLocaleString()} songs played 30 s or more).`,
+        `Imported ${result.inserted.toLocaleString()} entries (${result.musicPlays.toLocaleString()} songs played 30 s or more)` +
+          (result.replaced ? `; replaced ${result.replaced.toLocaleString()} estimated plays with exact times.` : "."),
       );
       onDone();
     } catch (err) {
@@ -176,6 +183,7 @@ export function ListeningExplorer() {
   useEffect(load, [load]);
 
   const totals = stats?.totals;
+  const rangeLabel = RANGES.find((r) => r.days === days)?.label ?? `${days}d`;
   const hasPlays = Boolean(stats && stats.totals.window_plays > 0);
   const maxDaypart = Math.max(...(stats?.dayparts.map((d) => d.minutes) || [0]), 1);
 
@@ -198,8 +206,8 @@ export function ListeningExplorer() {
           aria-label="Time range"
         >
           {RANGES.map((r) => (
-            <ToggleGroupItem key={r} value={String(r)} className="px-3 text-xs">
-              {r}d
+            <ToggleGroupItem key={r.days} value={String(r.days)} className="px-3 text-xs">
+              {r.label}
             </ToggleGroupItem>
           ))}
         </ToggleGroup>
@@ -240,12 +248,13 @@ export function ListeningExplorer() {
                 icon={Clock}
                 label="Last 30 days"
                 value={formatMinutes(totals.month_minutes)}
-                sub={`${totals.week_plays.toLocaleString()} plays this week`}
+                sub={`${totals.month_plays.toLocaleString()} plays`}
               />
               <StatTile
                 icon={Clock}
-                label={`Daily average (${days}d)`}
+                label="Daily average"
                 value={formatMinutes(totals.daily_average_minutes)}
+                sub={`Over ${totals.tracked_days.toLocaleString()} tracked day${totals.tracked_days === 1 ? "" : "s"}`}
               />
               <StatTile
                 icon={Flame}
@@ -263,7 +272,7 @@ export function ListeningExplorer() {
             ) : (
               <>
                 <div>
-                  <h4 className="mb-2 text-sm font-medium">Minutes per day</h4>
+                  <h4 className="mb-2 text-sm font-medium">Minutes per {stats.granularity}</h4>
                   <ResponsiveContainer width="100%" height={200}>
                     <BarChart data={stats.daily} margin={{ top: 4, right: 4, bottom: 0, left: -12 }}>
                       <CartesianGrid vertical={false} stroke="hsl(var(--border))" />
@@ -329,10 +338,10 @@ export function ListeningExplorer() {
 
                 <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
                   <div>
-                    <h4 className="mb-2 text-sm font-medium">Most played songs ({days}d)</h4>
+                    <h4 className="mb-2 text-sm font-medium">Most played songs ({rangeLabel})</h4>
                     <ol className="space-y-1.5 text-sm">
                       {stats.top_tracks.map((t, i) => (
-                        <li key={`${t.name}-${t.artist}`} className="flex items-baseline gap-2">
+                        <li key={t.track_id || `${t.name}-${t.artist}-${i}`} className="flex items-baseline gap-2">
                           <span className="w-5 text-right text-xs text-muted-foreground tabular-nums">{i + 1}</span>
                           <span className="min-w-0 flex-1 truncate">
                             {t.track_id ? (
@@ -357,7 +366,7 @@ export function ListeningExplorer() {
                     </ol>
                   </div>
                   <div>
-                    <h4 className="mb-2 text-sm font-medium">Most played artists ({days}d)</h4>
+                    <h4 className="mb-2 text-sm font-medium">Most played artists ({rangeLabel})</h4>
                     <ol className="space-y-1.5 text-sm">
                       {stats.top_artists.map((a, i) => (
                         <li key={a.name} className="flex items-baseline gap-2">

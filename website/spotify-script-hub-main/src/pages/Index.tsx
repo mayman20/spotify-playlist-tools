@@ -1,9 +1,10 @@
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Disc3, Star, Heart, Archive, Copy, Lock, Zap, ArrowRight } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, Navigate } from "react-router-dom";
+import { useEffect, useState } from "react";
 import { scripts } from "@/lib/mock-data";
-import { getSpotifyLoginUrl } from "@/lib/api";
+import { getSessionToken, getSpotifyLoginUrl } from "@/lib/api";
 
 const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
   Star, Heart, Archive, Copy, Lock, Zap,
@@ -11,9 +12,18 @@ const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
 
 export default function Index() {
   const loginUrl = getSpotifyLoginUrl();
-  const loginError = new URLSearchParams(window.location.search).get("login_error");
+  // Read the sign-in error once, then drop it from the URL so it does not reappear.
+  const [loginError] = useState(() => new URLSearchParams(window.location.search).get("login_error"));
+  useEffect(() => {
+    if (!loginError) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("login_error");
+    window.history.replaceState(window.history.state, "", url.toString());
+  }, [loginError]);
   const availableScripts = scripts.filter((script) => script.enabled !== false);
   const otherFeatures = scripts.filter((script) => script.enabled === false);
+
+  if (getSessionToken() && !loginError) return <Navigate to="/dashboard" replace />;
 
   return (
     <div className="min-h-screen flex flex-col">

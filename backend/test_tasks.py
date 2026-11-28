@@ -64,8 +64,11 @@ class FakeSpotify:
         return [c for c in self.calls if c in MUTATIONS]
 
 
-def pl(pid, name, desc="", owner="me"):
-    return {"id": pid, "name": name, "description": desc, "owner": {"id": owner}}
+def pl(pid, name, desc="", owner="me", total=None):
+    playlist = {"id": pid, "name": name, "description": desc, "owner": {"id": owner}}
+    if total is not None:
+        playlist["tracks"] = {"total": total}
+    return playlist
 
 
 class DryRunTests(unittest.TestCase):
@@ -134,6 +137,74 @@ class RealModeTests(unittest.TestCase):
         tasks.run_liked_add(sp)
         self.assertIn("user_playlist_create", sp.calls)
         self.assertIn("playlist_replace_items", sp.calls)
+
+
+class SafetyTests(unittest.TestCase):
+    def freshness(self, rows):
+        return mock.patch.object(tasks, "get_playlist_freshness", return_value={"playlists": rows})
+
+    def test_archive_preview_lists_candidates_and_protects_automation(self):
+        rows = [
+            {"id": "v", "name": "_vaulted", "freshness_score": 0, "is_automation": True},
+            {"id": "o", "name": "Old Road Trip", "freshness_score": 5, "is_automation": False},
+            {"id": "f", "name": "Fresh", "freshness_score": 90, "is_automation": False},
+            {"id": "a", "name": "[Archive] Done", "freshness_score": 0, "is_automation": False},
+        ]
+        sp = FakeSpotify([], {}, [])
+        with self.freshness(rows):
+            preview = tasks.run_archive_stale_playlists(sp, max_freshness_score=30, dry_run=True)
+        self.assertEqual(sp.mutations(), [])
+        self.assertEqual([r["old_name"] for r in preview["would_archive"]], ["Old Road Trip"])
+        self.assertEqual(preview["protected"], ["_vaulted"])
+        with self.freshness(rows):
+            done = tasks.run_archive_stale_playlists(sp, max_freshness_score=30)
+        self.assertEqual(sp.mutations(), ["playlist_change_details"])
+        self.assertEqual(done["archived_count"], 1)
+
+    def test_automation_detection(self):
+        self.assertTrue(tasks._is_automation_playlist(pl("v", "Vault", "[spotipy:vaulted_add]")))
+        self.assertTrue(tasks._is_automation_playlist(pl("m", "Nov picks", "Auto picks. [spotipy:monthly_recommend]")))
+        self.assertTrue(tasks._is_automation_playlist(pl("l", "Liked Songs Mirror")))
+        self.assertFalse(tasks._is_automation_playlist(pl("x", "Gym")))
+
+    def test_liked_mirror_refuses_to_overwrite_untagged_playlist(self):
+        sp = FakeSpotify([pl("g", "Gym", total=40)], {"g": ["t9"]}, ["t1"])
+        with self.assertRaises(tasks.OverwriteConfirmationRequired) as ctx:
+            tasks.run_liked_add(sp, playlist_id="g")
+        self.assertEqual((ctx.exception.playlist_name, ctx.exception.track_count), ("Gym", 40))
+        self.assertEqual(sp.mutations(), [])
+        tasks.run_liked_add(sp, playlist_id="g", confirm_overwrite=True)
+        self.assertIn("playlist_replace_items", sp.mutations())
+
+    def test_liked_mirror_runs_on_tagged_or_empty_target(self):
+        tagged = FakeSpotify([pl("m", "Mirror", tasks.LIKED_TAG, total=3000)], {}, ["t1"])
+        tasks.run_liked_add(tagged, playlist_id="m")
+        empty = FakeSpotify([pl("e", "New", total=0)], {}, ["t1"])
+        tasks.run_liked_add(empty, playlist_id="e")
+        self.assertIn("playlist_replace_items", tagged.mutations())
+        self.assertIn("playlist_replace_items", empty.mutations())
+
+    def test_vaulted_refuses_to_overwrite_untagged_playlist(self):
+        sp = FakeSpotify([pl("a", "Mix", total=2), pl("g", "Gym", total=12)], {"a": ["t1"], "g": ["t2"]}, [])
+        with self.assertRaises(tasks.OverwriteConfirmationRequired):
+            tasks.run_vaulted_add(sp, playlist_id="g")
+        self.assertEqual(sp.mutations(), [])
+
+    def test_last_added_reads_first_and_last_pages(self):
+        calls = []
+
+        class Pages:
+            def playlist_tracks(self, playlist_id, fields=None, limit=100, offset=0):
+                calls.append(offset)
+                stamp = "2024-02-23T00:00:00Z" if offset == 0 else "2026-11-20T00:00:00Z"
+                return {"items": [{"added_at": stamp}]}
+
+        latest = tasks._playlist_last_added_at(Pages(), "v", total=4500)
+        self.assertEqual(calls, [0, 4450])
+        self.assertEqual(latest.isoformat(), "2026-11-20T00:00:00+00:00")
+        calls.clear()
+        tasks._playlist_last_added_at(Pages(), "s", total=30)
+        self.assertEqual(calls, [0])
 
 
 class FlakyCall:

@@ -32,12 +32,12 @@ import time
 import shutil
 import logging
 import math
+import argparse
 from pathlib import Path
 from typing import List, Tuple
 
 from dotenv import load_dotenv
 import spotipy
-from spotipy.oauth2 import SpotifyOAuth
 from spotipy.exceptions import SpotifyException
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -67,18 +67,25 @@ logging.basicConfig(
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_PATH = PROJECT_ROOT / ".env"
 DEFAULT_CACHE_PATH = PROJECT_ROOT / ".cache" / "liked_mirror.cache"
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+from spotify_auth import authenticate, run_cli
 
-def auth_spotify(cache_path: str | None = None) -> spotipy.Spotify:
+def auth_spotify(cache_path: str | None = None, *, reauth=False) -> spotipy.Spotify:
     load_dotenv(dotenv_path=ENV_PATH)
     resolved_cache_path = cache_path or str(DEFAULT_CACHE_PATH)
     Path(resolved_cache_path).parent.mkdir(parents=True, exist_ok=True)
-    return spotipy.Spotify(
-        auth_manager=SpotifyOAuth(
-            scope=SCOPES,
-            cache_path=resolved_cache_path,
-            open_browser=True,
-        )
-    )
+    return authenticate(SCOPES, resolved_cache_path, reauth=reauth)
+
+def _is_network_error(exc: BaseException) -> bool:
+    """Builtin or requests/urllib3 connection and timeout errors.
+
+    requests' ConnectionError and Timeout do not subclass the builtins, so match them by name.
+    """
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    return bool(names & {"ConnectionError", "Timeout", "ReadTimeout", "ConnectTimeout", "ChunkedEncodingError"})
+
 
 def backoff(call, *args, **kwargs):
     """Retry/backoff for rate limits & transient errors."""
@@ -106,8 +113,8 @@ def backoff(call, *args, **kwargs):
                 time.sleep(max(retry_after, 2))
             else:
                 raise
-        except (TimeoutError, ConnectionError):
-            if attempt == 5:
+        except Exception as exc:
+            if not _is_network_error(exc) or attempt == 5:
                 raise
             logging.warning("Connection failed. Retrying in %.1fs…", delay)
             time.sleep(delay)
@@ -180,19 +187,28 @@ def fetch_all_saved_tracks(sp: spotipy.Spotify) -> List[Tuple[str, str]]:
 # Playlist helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
+LIKED_MIRROR_TAG = "[spotipy:liked_mirror]"
+
+
 def get_or_create_playlist(sp: spotipy.Spotify, user_id: str, name: str, public: bool) -> str:
-    """Find playlist by exact name owned by user or create it (no description)."""
+    """Find playlist by exact name owned by user or create it, keeping the website's mirror tag.
+
+    The website finds the mirror by its [spotipy:liked_mirror] description tag, so the tag is
+    added when missing and never cleared.
+    """
     limit = 50
     offset = 0
     while True:
         resp = backoff(sp.current_user_playlists, limit=limit, offset=offset)
         for pl in resp.get("items", []):
             if pl.get("name") == name and pl.get("owner", {}).get("id") == user_id:
-                # Ensure description is cleared
-                try:
-                    backoff(sp.playlist_change_details, pl["id"], description="")
-                except Exception:
-                    logging.warning("Could not clear the playlist description.")
+                description = pl.get("description") or ""
+                if LIKED_MIRROR_TAG.lower() not in description.lower():
+                    try:
+                        backoff(sp.playlist_change_details, pl["id"],
+                                description=f"{description.strip()} {LIKED_MIRROR_TAG}".strip())
+                    except Exception:
+                        logging.warning("Could not tag the mirror playlist.")
                 return pl["id"]
         if resp.get("next") is None:
             break
@@ -203,13 +219,8 @@ def get_or_create_playlist(sp: spotipy.Spotify, user_id: str, name: str, public:
         user=user_id,
         name=name,
         public=public,
-        # intentionally omit description to keep it blank
+        description=LIKED_MIRROR_TAG,
     )
-    # Make sure any default description is cleared
-    try:
-        backoff(sp.playlist_change_details, created["id"], description="")
-    except Exception:
-        logging.warning("Could not clear the playlist description for the new mirror.")
     return created["id"]
 
 def set_playlist_exact(sp: spotipy.Spotify, playlist_id: str, desired_ids: List[str]) -> None:
@@ -258,13 +269,20 @@ def fetch_playlist_track_ids(sp: spotipy.Spotify, playlist_id: str) -> List[str]
 # Main
 # ──────────────────────────────────────────────────────────────────────────────
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Mirror Liked Songs into the existing configured playlist.")
+    parser.add_argument("--check-auth", action="store_true", help="Check sign-in only; do not change playlists.")
+    parser.add_argument("--reauth", action="store_true", help="Sign in afresh; do not change playlists. Run again without this flag to sync.")
+    args = parser.parse_args(argv)
     load_dotenv(dotenv_path=ENV_PATH)
     playlist_name = os.getenv("PLAYLIST_NAME", DEFAULT_PLAYLIST_NAME)
     playlist_public = os.getenv("PLAYLIST_PUBLIC", str(DEFAULT_PLAYLIST_PUBLIC)).lower() == "true"
 
-    sp = auth_spotify()
+    sp = auth_spotify(reauth=args.reauth)
     me = backoff(sp.me)
+    if args.check_auth or args.reauth:
+        print("Spotify authorization verified. No playlist changes made.")
+        return
     user_id = me["id"]
 
     logging.info("Using playlist name: %s (public=%s)", playlist_name, playlist_public)
@@ -283,4 +301,4 @@ def main():
     logging.info("✅ Mirror complete — %d tracks in '%s'.", final_count, playlist_name)
 
 if __name__ == "__main__":
-    main()
+    sys.exit(run_cli(main))

@@ -75,6 +75,71 @@ class AuthCallbackErrorTests(unittest.TestCase):
         self.assertNotIn("secret-ish detail", "".join(logs.output))
 
 
+class TokenRefreshTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timedelta, timezone
+        from backend import db, spotify_auth
+        self.db, self.auth = db, spotify_auth
+        db.init_db(main.settings)
+        self.soon = datetime.now(timezone.utc) + timedelta(minutes=2)  # inside the 5-minute skew
+        db.upsert_tokens(main.settings, "tok-user", "T", "old-access", "refresh-1", self.soon, "h")
+
+    def test_refresh_happens_before_expiry_and_keeps_refresh_token(self):
+        with patch.object(self.auth, "refresh_access_token", return_value={"access_token": "new-access", "expires_in": 3600}) as refresh:
+            self.auth.get_spotify_client_for_user(main.settings, "tok-user")
+        refresh.assert_called_once()
+        row = self.db.get_tokens(main.settings, "tok-user")
+        self.assertEqual((row["access_token"], row["refresh_token"]), ("new-access", "refresh-1"))
+
+    def test_invalid_grant_requires_reconnect(self):
+        err = _status_error(400, {"error": "invalid_grant"})
+        with patch.object(self.auth, "refresh_access_token", side_effect=err), self.assertRaises(self.auth.ReconnectRequired):
+            self.auth.get_spotify_client_for_user(main.settings, "tok-user")
+
+    def test_sign_in_records_authorization_time(self):
+        self.db.mark_authorized(main.settings, "tok-user")
+        self.assertIsNotNone(self.db.get_authorized_at(main.settings, "tok-user"))
+
+
+class ErrorLayerTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(main.app)
+
+    def get(self, side_effect):
+        with patch.object(main, "_current_user_id", return_value="u1"), patch.object(
+            main, "get_spotify_client_for_user", side_effect=side_effect
+        ):
+            return self.client.get("/stats/overview", headers={"Origin": "http://localhost:5173"})
+
+    def test_expired_grant_returns_reconnect_json_with_cors(self):
+        resp = self.get(main.ReconnectRequired("expired"))
+        self.assertEqual(resp.status_code, 401)
+        self.assertTrue(resp.json()["reconnect_required"])
+        self.assertEqual(resp.headers.get("access-control-allow-origin"), "http://localhost:5173")
+
+    def test_spotify_rate_limit_maps_to_429(self):
+        from spotipy.exceptions import SpotifyException
+        resp = self.get(SpotifyException(429, -1, "rate", headers={"Retry-After": "7"}))
+        self.assertEqual(resp.status_code, 429)
+        self.assertEqual(resp.headers.get("retry-after"), "7")
+
+    def test_unexpected_error_is_json_500_with_cors(self):
+        with self.assertLogs("uvicorn.error", "WARNING"):
+            resp = self.get(RuntimeError("boom"))
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(resp.json(), {"detail": "Internal server error."})
+        self.assertEqual(resp.headers.get("access-control-allow-origin"), "http://localhost:5173")
+
+    def test_overwrite_guard_returns_409_with_details(self):
+        with patch.object(main, "_current_user_id", return_value="u1"), patch.object(
+            main, "get_spotify_client_for_user", return_value=(object(), {})
+        ), patch.object(main, "run_liked_add", side_effect=main.OverwriteConfirmationRequired("Liked Songs Mirror", "Gym", 40)):
+            resp = self.client.post("/run/liked", json={"target_playlist_id": "g"})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["playlist_name"], "Gym")
+        self.assertTrue(resp.json()["confirm_required"])
+
+
 class HistoryEndpointTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(main.app)  # startup creates tables in the temp SQLite DB
@@ -116,8 +181,9 @@ class HistoryEndpointTests(unittest.TestCase):
             again = self.client.post("/import/streaming-history", json={"entries": entries}).json()
             stats = self.client.get("/stats/listening", params={"days": 400, "tz": "America/Chicago"}).json()
         self.assertEqual(imported["inserted"], 1)
+        self.assertEqual(imported["music_plays"], 1)
         self.assertEqual(again["inserted"], 0)
-        self.assertEqual(stats["data"]["days"], 365)
+        self.assertEqual(stats["data"]["days"], 400)
         self.assertEqual(stats["data"]["timezone"], "America/Chicago")
         self.assertEqual(stats["data"]["stored_plays"], {"import": 1})
         self.assertFalse(stats["data"]["minutes_are_estimates"])

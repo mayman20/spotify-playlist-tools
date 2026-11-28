@@ -1,13 +1,3 @@
-export interface SpotifyUser {
-  id: string;
-  displayName: string;
-  email: string;
-  avatarUrl: string;
-  playlists: number;
-  savedTracks: number;
-  following: number;
-}
-
 export interface ConfigField {
   name: string;
   label: string;
@@ -25,14 +15,4 @@ export interface Script {
   configFields: ConfigField[];
   enabled?: boolean;
   disabledReason?: string;
-}
-
-export interface Run {
-  id: string;
-  scriptId: string;
-  scriptName: string;
-  status: 'queued' | 'running' | 'succeeded' | 'failed';
-  startedAt: string;
-  duration: string;
-  logsPreview: string;
 }

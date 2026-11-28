@@ -1,0 +1,10 @@
+[Unit]
+Description=Save recent Spotify plays for the Spotify website (spotipy_scripts)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+# Render free instance may need ~60 s to wake; retry once more after that.
+ExecStart=/usr/bin/curl -fsS -m 150 --retry 2 --retry-delay 30 --retry-all-errors -X POST -o /dev/null -w "collect HTTP %%{http_code}\n" https://spotipy-website.onrender.com/internal/collect
