@@ -11,6 +11,7 @@ const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
 
 export default function Index() {
   const loginUrl = getSpotifyLoginUrl();
+  const loginError = new URLSearchParams(window.location.search).get("login_error");
   const availableScripts = scripts.filter((script) => script.enabled !== false);
   const otherFeatures = scripts.filter((script) => script.enabled === false);
 
@@ -27,6 +28,11 @@ export default function Index() {
           Run automations to organize playlists, liked songs, and your library.
           Connect your Spotify account to get started.
         </p>
+        {loginError && (
+          <p role="alert" className="mb-6 max-w-lg rounded-md border border-destructive/50 px-4 py-2 text-sm text-destructive">
+            Spotify sign-in failed ({loginError}). Try again; if it repeats, the backend's Spotify app settings need attention.
+          </p>
+        )}
         {loginUrl ? (
           <Button size="lg" asChild className="text-base px-8">
             <a href={loginUrl}>

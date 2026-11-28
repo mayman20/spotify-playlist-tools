@@ -1,3 +1,5 @@
+import logging
+import re
 from urllib.parse import quote_plus
 
 from dotenv import load_dotenv
@@ -40,6 +42,21 @@ from .tasks import (
     run_vaulted_add,
     search_artists,
 )
+
+logger = logging.getLogger("uvicorn.error")
+
+
+def _spotify_error_code(exc: httpx.HTTPStatusError) -> str:
+    """Return Spotify's short OAuth/Web API error code (e.g. invalid_client), sanitized for URLs and logs."""
+    try:
+        body = exc.response.json()
+    except ValueError:
+        return ""
+    code = body.get("error") if isinstance(body, dict) else None
+    if isinstance(code, dict):
+        code = code.get("message")
+    return re.sub(r"[^a-z0-9]+", "_", str(code or "").lower()).strip("_")[:48]
+
 
 settings = Settings()
 app = FastAPI(title="Spotipy Scripts API", version="0.2.0")
@@ -129,14 +146,19 @@ def auth_callback(code: str | None = None, state: str | None = None, error: str 
         user = store_login_tokens(settings, token_data)
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
+        code = _spotify_error_code(exc)
         # Common case: app is still in development mode and this Spotify user is not allowlisted.
         if status == 403:
             err = "spotify_forbidden_user_or_app_mode"
         else:
             err = f"spotify_http_{status}"
+        if code:
+            err = f"{err}_{code}"
+        logger.warning("Spotify login failed: %s %s -> %s", exc.request.method, exc.request.url.path, err)
         target = f"{return_to}?login_error={quote_plus(err)}"
         return RedirectResponse(target, status_code=302)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Spotify login failed after token exchange: %s", type(exc).__name__)
         target = f"{return_to}?login_error={quote_plus('spotify_auth_failed')}"
         return RedirectResponse(target, status_code=302)
 
