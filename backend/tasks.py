@@ -209,6 +209,21 @@ def _playlist_track_ids(sp: spotipy.Spotify, playlist_id: str) -> list[str]:
     return tracks
 
 
+def _artist_albums(sp: spotipy.Spotify, artist_id: str, album_type: str = "album", country: str = "US") -> list[dict]:
+    """All of an artist's albums. Spotify documents 10 per page; older clients still accept 50."""
+    try:
+        resp = _backoff(sp.artist_albums, artist_id, album_type=album_type, limit=50, country=country)
+    except SpotifyException as exc:
+        if exc.http_status != 400:
+            raise
+        resp = _backoff(sp.artist_albums, artist_id, album_type=album_type, limit=10, country=country)
+    albums = []
+    while resp:
+        albums.extend((resp or {}).get("items") or [])
+        resp = _backoff(sp.next, resp) if (resp or {}).get("next") else None
+    return albums
+
+
 def _liked_track_ids(sp: spotipy.Spotify) -> list[str]:
     liked: list[str] = []
     results = _backoff(sp.current_user_saved_tracks, limit=50)
@@ -223,6 +238,12 @@ def _liked_track_ids(sp: spotipy.Spotify) -> list[str]:
 
 
 def _library_track_source(sp: spotipy.Spotify, user_id: str) -> dict:
+    """Track IDs and artist IDs of the vault (or liked songs), cached for 10 minutes.
+
+    One read serves the genre breakdown and the artist catalog. The field filter returns each
+    track's artists on the same pages as the IDs, so no batch GET /tracks lookups are needed
+    (Development mode is removing that endpoint).
+    """
     cache_key = f"library_source:{user_id}"
     cached = _cache_get(cache_key)
     if cached:
@@ -230,24 +251,31 @@ def _library_track_source(sp: spotipy.Spotify, user_id: str) -> dict:
 
     playlists = _all_user_playlists(sp)
     vaulted = _find_vaulted_playlist(playlists, user_id)
-
     if vaulted:
-        track_ids = _playlist_track_ids(sp, vaulted["id"])
+        results = _backoff(sp.playlist_tracks, vaulted["id"], fields="items(track(id,artists(id))),next", limit=100)
         payload = {
             "source": "vaulted_playlist",
             "source_playlist_id": vaulted.get("id"),
             "source_playlist_name": vaulted.get("name") or "_vaulted",
-            "track_ids": track_ids,
         }
-        return _cache_set(cache_key, payload, ttl=180)
+    else:
+        results = _backoff(sp.current_user_saved_tracks, limit=50)
+        payload = {"source": "liked_songs", "source_playlist_id": None, "source_playlist_name": None}
 
-    payload = {
-        "source": "liked_songs",
-        "source_playlist_id": None,
-        "source_playlist_name": None,
-        "track_ids": _liked_track_ids(sp),
-    }
-    return _cache_set(cache_key, payload, ttl=180)
+    track_ids: list[str] = []
+    artist_ids: set[str] = set()
+    while results:
+        for item in results.get("items") or []:
+            track = (item or {}).get("track") or {}
+            if not track.get("id"):
+                continue
+            track_ids.append(track["id"])
+            for artist in track.get("artists") or []:
+                if (artist or {}).get("id"):
+                    artist_ids.add(artist["id"])
+        results = _backoff(sp.next, results) if results.get("next") else None
+    payload.update(track_ids=track_ids, artist_ids=sorted(artist_ids))
+    return _cache_set(cache_key, payload, ttl=600)
 
 
 def _playlist_last_added_at(sp: spotipy.Spotify, playlist_id: str, total: int) -> datetime | None:
@@ -598,11 +626,7 @@ def get_artist_catalog_depth(sp: spotipy.Spotify, artist_id: str) -> dict:
     library = _library_track_source(sp, user_id)
     library_track_ids = set(library.get("track_ids") or [])
 
-    albums_resp = _backoff(sp.artist_albums, artist_id, album_type="album", limit=50, country="US")
-    all_albums = []
-    while albums_resp:
-        all_albums.extend((albums_resp or {}).get("items") or [])
-        albums_resp = _backoff(sp.next, albums_resp) if (albums_resp or {}).get("next") else None
+    all_albums = _artist_albums(sp, artist_id, album_type="album", country="US")
 
     seen_names: set[str] = set()
     unique_albums = []
@@ -680,18 +704,8 @@ def get_genre_breakdown(sp: spotipy.Spotify) -> dict:
         return cached
 
     library = _library_track_source(sp, user_id)
-    source_track_ids = [tid for tid in (library.get("track_ids") or []) if tid]
-    scanned = len(source_track_ids)
-
-    artist_ids: set[str] = set()
-    for i in range(0, len(source_track_ids), 50):
-        batch = source_track_ids[i:i + 50]
-        tracks_resp = _backoff(sp.tracks, batch)
-        for track in ((tracks_resp or {}).get("tracks") or []):
-            for artist in ((track or {}).get("artists") or []):
-                aid = (artist or {}).get("id")
-                if aid:
-                    artist_ids.add(aid)
+    artist_ids: set[str] = set(library.get("artist_ids") or [])
+    scanned = len(library.get("track_ids") or [])
 
     genre_counts: dict[str, int] = defaultdict(int)
     artist_id_list = list(artist_ids)

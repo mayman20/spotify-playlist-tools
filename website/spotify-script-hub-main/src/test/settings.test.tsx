@@ -10,6 +10,9 @@ const { api, toast } = vi.hoisted(() => ({
     getSessionToken: vi.fn(() => localStorage.getItem("spotify_session_token") || ""),
     getSpotifyLoginUrl: vi.fn(() => "https://backend.example/auth/login"),
     logoutSession: vi.fn(),
+    fetchApiUsage: vi.fn(() => Promise.resolve({ day: "2026-11-28", calls: 12, by_endpoint: {}, rate_limited: 0, background_cap: 1500, blocked_until: null })),
+    downloadMyData: vi.fn(),
+    deleteMyData: vi.fn(),
   },
   toast: vi.fn(),
 }));

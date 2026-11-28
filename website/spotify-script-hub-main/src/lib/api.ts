@@ -550,3 +550,177 @@ export async function importStreamingHistory(
   }
   return totals;
 }
+
+function authHeaders(): Record<string, string> {
+  return { Authorization: `Bearer ${getSessionToken()}` };
+}
+
+export type PlayTableGroup = "track" | "artist" | "album";
+export type PlayTableSort = "plays" | "minutes" | "skip_rate" | "first_played" | "last_played";
+
+export type PlayTableRow = {
+  name: string;
+  artist: string | null;
+  album: string | null;
+  track_id: string | null;
+  plays: number;
+  minutes: number;
+  skips: number | null;
+  skip_rate: number | null;
+  skip_sample: number;
+  first_played: string;
+  last_played: string;
+};
+
+export type PlayTable = {
+  group: PlayTableGroup;
+  sort: PlayTableSort;
+  total_items: number;
+  has_skip_data: boolean;
+  rows: PlayTableRow[];
+};
+
+/** Personal play counts and skip rates from stored plays (days=0 means all time). */
+export async function fetchPlayTable(opts: {
+  group: PlayTableGroup;
+  sort: PlayTableSort;
+  days: number;
+  q?: string;
+  limit?: number;
+}): Promise<PlayTable> {
+  const params = new URLSearchParams({
+    group: opts.group,
+    sort: opts.sort,
+    days: String(opts.days),
+    limit: String(opts.limit ?? 200),
+  });
+  if (opts.q) params.set("q", opts.q);
+  const resp = await apiFetch(`${API_BASE}/stats/plays?${params}`, { headers: authHeaders() });
+  if (!resp.ok) throw await toApiError(resp, `Play counts unavailable: ${resp.status}`);
+  return (await resp.json()).data;
+}
+
+export type TopHistory = {
+  entity: "artists" | "tracks";
+  time_range: TimeRange;
+  dates: string[];
+  compared_to: string | null;
+  series: { id: string; name: string; subtitle: string | null; image_url: string | null; ranks: (number | null)[] }[];
+  movement: {
+    id: string;
+    name: string;
+    subtitle: string | null;
+    image_url: string | null;
+    rank: number;
+    previous_rank: number | null;
+    change: number | null;
+    is_new: boolean;
+  }[];
+};
+
+/** Daily-saved rank history of Spotify's top lists. */
+export async function fetchTopHistory(entity: "artists" | "tracks", timeRange: TimeRange, days = 90): Promise<TopHistory> {
+  const params = new URLSearchParams({ entity, time_range: timeRange, days: String(days), limit: "10" });
+  const resp = await apiFetch(`${API_BASE}/stats/top-history?${params}`, { headers: authHeaders() });
+  if (!resp.ok) throw await toApiError(resp, `Top list history unavailable: ${resp.status}`);
+  return (await resp.json()).data;
+}
+
+export type ApiUsage = {
+  day: string;
+  calls: number;
+  by_endpoint: Record<string, number>;
+  rate_limited: number;
+  background_cap: number;
+  blocked_until: string | null;
+};
+
+export async function fetchApiUsage(): Promise<ApiUsage> {
+  const resp = await apiFetch(`${API_BASE}/stats/api-usage`, { headers: authHeaders() });
+  if (!resp.ok) throw await toApiError(resp, `API usage unavailable: ${resp.status}`);
+  return (await resp.json()).data;
+}
+
+/** Download everything the site stores about you as a JSON Lines file. */
+export async function downloadMyData(): Promise<void> {
+  const resp = await apiFetch(`${API_BASE}/me/export`, { headers: authHeaders() });
+  if (!resp.ok) throw await toApiError(resp, `Export failed: ${resp.status}`);
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `spotify-site-data-${new Date().toISOString().slice(0, 10)}.jsonl`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+/** Delete every stored play, top-list snapshot and token for you (signs you out). */
+export async function deleteMyData(): Promise<{ plays_deleted: number; snapshots_deleted: number }> {
+  const resp = await apiFetch(`${API_BASE}/me/data`, { method: "DELETE", headers: authHeaders() });
+  if (!resp.ok) throw await toApiError(resp, `Delete failed: ${resp.status}`);
+  return resp.json();
+}
+
+export type LikedTrack = {
+  track_id: string;
+  name: string;
+  artist: string | null;
+  album: string | null;
+  release_date: string | null;
+  added_at: string;
+  removed_at: string | null;
+  image_url: string | null;
+};
+
+export type LikedTimeline = {
+  total: number;
+  added_30d: number;
+  removed_30d: number;
+  median_release_year: number | null;
+  library_age_years: number | null;
+  growth: { month: string; added: number; total: number }[];
+  decades: { decade: string; count: number }[];
+  save_lag: { buckets: { label: string; count: number }[]; median_days: number | null; within_month_share: number | null; sample: number };
+  time_capsules: (LikedTrack & { years_ago: number })[];
+  top_artists: { name: string; count: number }[];
+  oldest_release: LikedTrack | null;
+  first_liked: LikedTrack | null;
+  recently_removed: LikedTrack[];
+  ledger: {
+    indexed: number;
+    spotify_total: number | null;
+    count_matches: boolean;
+    last_refresh: string | null;
+    set_verified_at: string | null;
+  };
+};
+
+export async function fetchLikedTimeline(): Promise<LikedTimeline> {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "America/New_York";
+  const resp = await apiFetch(`${API_BASE}/library/liked/timeline?${new URLSearchParams({ tz })}`, { headers: authHeaders() });
+  if (!resp.ok) throw await toApiError(resp, `Liked Songs stats unavailable: ${resp.status}`);
+  return (await resp.json()).data;
+}
+
+/** Re-scan Liked Songs now (rate-limited on the server). */
+export async function refreshLikedIndex(): Promise<{ kind: string; indexed: number; added: number; removed: number }> {
+  const resp = await apiFetch(`${API_BASE}/library/liked/refresh`, { method: "POST", headers: authHeaders() });
+  if (!resp.ok) throw await toApiError(resp, `Refresh failed: ${resp.status}`);
+  return (await resp.json()).data;
+}
+
+/** Download the Liked Songs backup as CSV. */
+export async function downloadLikedBackup(): Promise<void> {
+  const resp = await apiFetch(`${API_BASE}/library/liked/export.csv`, { headers: authHeaders() });
+  if (!resp.ok) throw await toApiError(resp, `Backup failed: ${resp.status}`);
+  const url = URL.createObjectURL(await resp.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `liked-songs-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}

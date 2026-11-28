@@ -96,6 +96,16 @@ class TokenRefreshTests(unittest.TestCase):
         with patch.object(self.auth, "refresh_access_token", side_effect=err), self.assertRaises(self.auth.ReconnectRequired):
             self.auth.get_spotify_client_for_user(main.settings, "tok-user")
 
+    def test_refresh_finishing_after_account_deletion_does_not_recreate_it(self):
+        def refresh_then_account_gone(settings, refresh_token):
+            self.db.delete_tokens(main.settings, "tok-user")  # DELETE /me/data lands mid-refresh
+            return {"access_token": "new-access", "expires_in": 3600}
+
+        with patch.object(self.auth, "refresh_access_token", side_effect=refresh_then_account_gone), \
+                self.assertRaises(self.auth.ReconnectRequired):
+            self.auth.get_spotify_client_for_user(main.settings, "tok-user")
+        self.assertIsNone(self.db.get_tokens(main.settings, "tok-user"))
+
     def test_sign_in_records_authorization_time(self):
         self.db.mark_authorized(main.settings, "tok-user")
         self.assertIsNotNone(self.db.get_authorized_at(main.settings, "tok-user"))
@@ -159,6 +169,20 @@ class HistoryEndpointTests(unittest.TestCase):
         self.assertEqual(first, {"ok": True, "status": "collected"})
         self.assertEqual(second, {"ok": True, "status": "skipped"})
         self.assertEqual(collect.call_count, 2)
+
+    def test_collect_stops_calling_spotify_once_rate_limited(self):
+        from backend import budget
+
+        def collect_and_hit_quota(settings, user_id):
+            budget._blocked_until = 9e12  # the first user's call hit a long 429
+            return 1
+
+        with patch.object(main, "list_user_ids", return_value=["u1", "u2", "u3"]), patch.object(
+            main, "collect_recent_plays", side_effect=collect_and_hit_quota
+        ) as collect, patch.object(main, "_snapshot_user", return_value=0):
+            self.client.post("/internal/collect")
+        budget.reset_for_tests()
+        self.assertEqual(collect.call_count, 1)
 
     def test_collect_failure_for_one_user_does_not_break_run(self):
         with patch.object(main, "list_user_ids", return_value=["bad", "good"]), patch.object(

@@ -110,8 +110,12 @@ def init_history(settings: Settings) -> None:
             _execute(settings, f"ALTER TABLE plays ADD COLUMN IF NOT EXISTS {name} {pg}")
 
 
-def insert_plays(settings: Settings, spotify_user_id: str, plays: list[dict]) -> int:
-    """Insert plays, ignoring ones already stored (same user + played_at). Returns rows inserted."""
+def insert_plays(settings: Settings, spotify_user_id: str, plays: list[dict], require_account: bool = False) -> int:
+    """Insert plays, ignoring ones already stored (same user + played_at). Returns rows inserted.
+
+    require_account=True writes only while the user's token row exists, so a collection that
+    was already running cannot re-create data right after DELETE /me/data.
+    """
     if not plays:
         return 0
     rows = []
@@ -119,12 +123,21 @@ def insert_plays(settings: Settings, spotify_user_id: str, plays: list[dict]) ->
         values = [spotify_user_id, _store_ts(settings, p["played_at"])]
         values += [p.get(col) for col in _INSERT_COLUMNS[2:]]
         values[_INSERT_COLUMNS.index("ms_played")] = int(p["ms_played"])
+        if require_account:
+            values.append(spotify_user_id)
         rows.append(tuple(values))
     placeholders = ", ".join(["%s"] * len(_INSERT_COLUMNS))
-    sql = (
-        f"INSERT INTO plays ({', '.join(_INSERT_COLUMNS)}) VALUES ({placeholders})"
-        " ON CONFLICT (spotify_user_id, played_at) DO NOTHING"
-    )
+    if require_account:
+        sql = (
+            f"INSERT INTO plays ({', '.join(_INSERT_COLUMNS)}) SELECT {placeholders}"
+            " WHERE EXISTS (SELECT 1 FROM spotify_user_tokens WHERE spotify_user_id = %s)"
+            " ON CONFLICT (spotify_user_id, played_at) DO NOTHING"
+        )
+    else:
+        sql = (
+            f"INSERT INTO plays ({', '.join(_INSERT_COLUMNS)}) VALUES ({placeholders})"
+            " ON CONFLICT (spotify_user_id, played_at) DO NOTHING"
+        )
     return _execute(settings, sql, many=rows)
 
 
@@ -242,6 +255,67 @@ def remove_recent_duplicates(settings: Settings, spotify_user_id: str, plays: li
     )
 
 
+def iter_plays(settings: Settings, spotify_user_id: str, batch: int = 5000):
+    """Every stored play as a dict, oldest first, streamed so exports never load all rows."""
+    sql = f"SELECT {', '.join(_COLUMNS)} FROM plays WHERE spotify_user_id = %s ORDER BY played_at"
+    if _use_sqlite(settings):
+        # Starlette advances sync generators on worker threads, which can differ per chunk.
+        conn = sqlite3.connect(_sqlite_path(settings), check_same_thread=False)
+        try:
+            for row in conn.execute(sql.replace("%s", "?"), (spotify_user_id,)):
+                yield _export_row(row)
+        finally:
+            conn.close()
+        return
+    with psycopg.connect(settings.database_url) as conn:
+        with conn.cursor(name="export_plays") as cur:
+            cur.itersize = batch
+            cur.execute(sql, (spotify_user_id,))
+            for row in cur:
+                yield _export_row(row)
+
+
+def _export_row(row) -> dict:
+    play = dict(zip(_COLUMNS, row))
+    play["played_at"] = _as_utc(play["played_at"]).isoformat()
+    for key in ("skipped", "shuffle", "offline", "incognito"):
+        if play.get(key) is not None:
+            play[key] = bool(play[key])
+    return play
+
+
+def delete_user_plays(settings: Settings, spotify_user_id: str) -> int:
+    return _execute(settings, "DELETE FROM plays WHERE spotify_user_id = %s", (spotify_user_id,))
+
+
+def drop_imported_matches(settings: Settings, spotify_user_id: str, plays: list[dict]) -> list[dict]:
+    """Remove collected plays that an imported play already covers (the inverse of
+    remove_recent_duplicates), so re-reading the last 50 plays never double counts a listen
+    that an import replaced."""
+    if not plays:
+        return plays
+    moments = [_as_utc(p["played_at"]) for p in plays]
+    # Imported starts are ts - ms_played, so look back far enough to cover long tracks.
+    lo, hi = min(moments) - timedelta(hours=1) - MATCH_WINDOW, max(moments) + MATCH_WINDOW
+    rows = _execute(
+        settings,
+        "SELECT played_at, ms_played, track_name FROM plays WHERE spotify_user_id = %s AND source = 'import'"
+        " AND played_at >= %s AND played_at <= %s",
+        (spotify_user_id, _store_ts(settings, lo), _store_ts(settings, hi)),
+        fetch=True,
+    )
+    if not rows:
+        return plays
+    spans: dict[str, list[tuple[datetime, datetime]]] = defaultdict(list)
+    for played_at, ms, name in rows:
+        start = _as_utc(played_at)
+        spans[_norm(name)].append((start - MATCH_WINDOW, start + timedelta(milliseconds=int(ms or 0)) + MATCH_WINDOW))
+    return [
+        p for p in plays
+        if not any(a <= _as_utc(p["played_at"]) <= b for a, b in spans.get(_norm(p["track_name"]), ()))
+    ]
+
+
 # ── Parsing ────────────────────────────────────────────────────────────────────
 
 
@@ -325,14 +399,15 @@ def parse_extended_history(entries: list[dict]) -> list[dict]:
 
 
 def collect_recent_plays(settings: Settings, spotify_user_id: str) -> int:
-    """Save any recently-played tracks newer than the last stored one. Returns plays inserted."""
+    """Save the latest 50 plays; ones already stored are ignored. Returns plays inserted.
+
+    No `after` cursor on purpose: offline or late-synced plays arrive with older timestamps
+    than plays already stored, and a cursor would skip them forever. Same single call.
+    """
     sp, _row = get_spotify_client_for_user(settings, spotify_user_id)
-    last = latest_played_at(settings, spotify_user_id, source="recent")
-    kwargs = {"limit": 50}
-    if last is not None:
-        kwargs["after"] = int(last.timestamp() * 1000)
-    response = sp.current_user_recently_played(**kwargs) or {}
-    return insert_plays(settings, spotify_user_id, parse_recent_items(response.get("items") or []))
+    response = sp.current_user_recently_played(limit=50) or {}
+    plays = drop_imported_matches(settings, spotify_user_id, parse_recent_items(response.get("items") or []))
+    return insert_plays(settings, spotify_user_id, plays, require_account=True)
 
 
 # ── Stats ──────────────────────────────────────────────────────────────────────
@@ -517,4 +592,107 @@ def compute_listening_stats(rows, tz: ZoneInfo, now: datetime, days: int = 30) -
         "tracking_since": first.isoformat() if first else None,
         "sources": sorted(sources),
         "minutes_are_estimates": "recent" in sources,
+    }
+
+
+# ── Play counts and skip rates ─────────────────────────────────────────────────
+
+TABLE_GROUPS = ("track", "artist", "album")
+TABLE_SORTS = ("plays", "minutes", "skip_rate", "first_played", "last_played")
+# Skip rates on fewer listens than this are noise (1 of 1 = 100%), so they sort after the rest.
+MIN_SKIP_SAMPLE = 5
+
+_LEAD = "COALESCE(primary_artist, artist_name)"
+_GROUP_KEYS = {
+    "track": f"COALESCE(track_id, LOWER(track_name) || '|' || LOWER({_LEAD}))",
+    "artist": f"LOWER({_LEAD})",
+    "album": f"LOWER(COALESCE(album_name, 'Unknown album')) || '|' || LOWER({_LEAD})",
+}
+_ORDER = {
+    "plays": "plays DESC, ms DESC",
+    "minutes": "ms DESC, plays DESC",
+    "skip_rate": f"(CASE WHEN skip_base >= {MIN_SKIP_SAMPLE} THEN 1 ELSE 0 END) DESC,"
+                 " (CASE WHEN skip_base > 0 THEN skips * 1.0 / skip_base ELSE -1 END) DESC, skip_base DESC",
+    "first_played": "first_played ASC",
+    "last_played": "last_played DESC",
+}
+
+
+def query_play_table(
+    settings: Settings,
+    spotify_user_id: str,
+    group: str = "track",
+    sort: str = "plays",
+    since: datetime | None = None,
+    q: str | None = None,
+    limit: int = 100,
+) -> dict:
+    """Personal play counts, minutes and skip rates per track, artist or album.
+
+    Aggregated in the database, so memory scales with `limit`, not with the size of the
+    history. Skips are known only for imported history (Spotify's export records them):
+    collected plays count toward plays and minutes but not skip rates. A skip is an entry
+    Spotify marked skipped, or any listen under 30 seconds.
+    """
+    group = group if group in TABLE_GROUPS else "track"
+    sort = sort if sort in TABLE_SORTS else "plays"
+    limit = max(1, min(int(limit), 500))
+    where = "spotify_user_id = %s"
+    params: list = [spotify_user_id]
+    if since is not None:
+        where += " AND played_at >= %s"
+        params.append(_store_ts(settings, since))
+    having = ""
+    needle = _norm(q) if q else ""
+    if needle:
+        pattern = "%" + needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        fields = {"track": ("track_name", _LEAD, "album_name"), "artist": (_LEAD,), "album": ("album_name", _LEAD)}[group]
+        having = " HAVING " + " OR ".join(f"LOWER(MAX(COALESCE({f}, ''))) LIKE %s ESCAPE '\\'" for f in fields)
+        params.extend([pattern] * len(fields))
+    # Grouped in a subquery so ORDER BY can use the aggregates by name (Postgres does not allow
+    # output aliases inside ORDER BY expressions; SQLite does).
+    sql = f"""
+        SELECT name, artist, album, track_id, plays, ms, skip_base, skips, first_played, last_played, total_items
+        FROM (
+            SELECT MAX(track_name) AS name, MAX({_LEAD}) AS artist, MAX(album_name) AS album, MAX(track_id) AS track_id,
+                   SUM(CASE WHEN ms_played >= {MIN_PLAY_MS} THEN 1 ELSE 0 END) AS plays,
+                   SUM(ms_played) AS ms,
+                   SUM(CASE WHEN source = 'import' THEN 1 ELSE 0 END) AS skip_base,
+                   SUM(CASE WHEN source = 'import' AND (skipped = TRUE OR ms_played < {MIN_PLAY_MS}) THEN 1 ELSE 0 END) AS skips,
+                   MIN(played_at) AS first_played, MAX(played_at) AS last_played,
+                   COUNT(*) OVER () AS total_items
+            FROM plays WHERE {where}
+            GROUP BY {_GROUP_KEYS[group]}{having}
+        ) AS grouped
+        ORDER BY {_ORDER[sort]}
+        LIMIT {limit}
+    """
+    rows = _execute(settings, sql, tuple(params), fetch=True)
+    out = []
+    for name, artist, album, track_id, plays, ms, base, skips, first, last, _total in rows:
+        base, skips = int(base or 0), int(skips or 0)
+        if group == "artist":
+            name, artist, album, track_id = artist, None, None, None
+        elif group == "album":
+            name, artist, album, track_id = album or "Unknown album", artist, None, None
+        out.append(
+            {
+                "name": name,
+                "artist": artist,
+                "album": album,
+                "track_id": track_id,
+                "plays": int(plays or 0),
+                "minutes": _minutes(int(ms or 0)),
+                "skips": skips if base else None,
+                "skip_rate": round(skips / base, 3) if base else None,
+                "skip_sample": base,
+                "first_played": _as_utc(first).isoformat(),
+                "last_played": _as_utc(last).isoformat(),
+            }
+        )
+    return {
+        "group": group,
+        "sort": sort,
+        "total_items": int(rows[0][-1]) if rows else 0,
+        "rows": out,
     }

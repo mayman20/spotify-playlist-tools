@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ScriptCard } from "@/components/ScriptCard";
 import { scripts } from "@/lib/mock-data";
 import { ListeningExplorer } from "@/components/ListeningExplorer";
+import { TopMovement } from "@/components/TopMovement";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import {
   fetchGenrePlaylistRecommendations,
@@ -518,6 +519,9 @@ export default function Dashboard() {
               </CardContent>
             </Card>
           </div>
+
+          {/* ── Top list movement (daily snapshots) ──────────────────────── */}
+          <TopMovement />
 
           {/* ── Listening Explorer ─────────────────────────────────────── */}
           <ListeningExplorer />

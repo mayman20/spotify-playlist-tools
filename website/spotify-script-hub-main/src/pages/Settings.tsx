@@ -4,8 +4,32 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { toast } from "@/components/ui/use-toast";
-import { LogOut, Shield, Info } from "lucide-react";
-import { clearSessionToken, fetchMe, getApiBaseUrl, getSessionToken, getSpotifyLoginUrl, logoutSession } from "@/lib/api";
+import { clearLocalRuns } from "@/lib/run-history";
+import { Database, Download, LogOut, Shield, Info, Trash2 } from "lucide-react";
+import { Input } from "@/components/ui/input";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import {
+  clearSessionToken,
+  deleteMyData,
+  downloadMyData,
+  fetchApiUsage,
+  fetchMe,
+  getApiBaseUrl,
+  getSessionToken,
+  getSpotifyLoginUrl,
+  logoutSession,
+  type ApiUsage,
+} from "@/lib/api";
 
 type MeResponse = { spotify_user_id: string; display_name: string };
 
@@ -13,6 +37,9 @@ export default function Settings() {
   const [profile, setProfile] = useState<MeResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [deleteText, setDeleteText] = useState("");
+  const [usage, setUsage] = useState<ApiUsage | null>(null);
   const apiBase = getApiBaseUrl();
   const loginUrl = getSpotifyLoginUrl();
 
@@ -26,7 +53,38 @@ export default function Settings() {
       .then((data) => setProfile(data))
       .catch(() => setProfile(null))
       .finally(() => setLoading(false));
+    fetchApiUsage()
+      .then(setUsage)
+      .catch(() => setUsage(null));
   }, [apiBase]);
+
+  const exportData = async () => {
+    setExporting(true);
+    try {
+      await downloadMyData();
+    } catch (error) {
+      toast({ title: "Export failed", description: error instanceof Error ? error.message : "Try again.", variant: "destructive" });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const deleteData = async () => {
+    try {
+      const result = await deleteMyData();
+      clearSessionToken();
+      clearLocalRuns();
+      setProfile(null);
+      toast({
+        title: "Your data was deleted",
+        description: `Removed ${result.plays_deleted.toLocaleString()} plays and ${result.snapshots_deleted.toLocaleString()} top-list snapshots, and signed you out.`,
+      });
+    } catch (error) {
+      toast({ title: "Delete failed", description: error instanceof Error ? error.message : "Try again.", variant: "destructive" });
+    } finally {
+      setDeleteText("");
+    }
+  };
 
   const disconnect = async () => {
     if (!getSessionToken()) {
@@ -114,6 +172,46 @@ export default function Settings() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base flex items-center gap-2">
+            <Database className="h-4 w-4" /> Your data
+          </CardTitle>
+          <CardDescription>
+            The site stores your plays (saved hourly and from imports), daily top-list snapshots and your Spotify sign-in.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-wrap gap-2">
+          <Button variant="outline" onClick={exportData} disabled={!profile || exporting}>
+            <Download className="mr-2 h-4 w-4" /> {exporting ? "Preparing..." : "Download my data"}
+          </Button>
+          <AlertDialog onOpenChange={(open) => !open && setDeleteText("")}>
+            <AlertDialogTrigger asChild>
+              <Button variant="destructive" disabled={!profile}>
+                <Trash2 className="mr-2 h-4 w-4" /> Delete my data
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Delete everything the site stores about you?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  This permanently deletes your saved plays, imported history and top-list snapshots, and signs you out.
+                  Your Spotify account and playlists are not touched. Download your data first if you want a copy. Type
+                  DELETE to confirm.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <Input value={deleteText} onChange={(e) => setDeleteText(e.target.value)} placeholder="DELETE" aria-label="Type DELETE to confirm" />
+              <AlertDialogFooter>
+                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction onClick={deleteData} disabled={deleteText !== "DELETE"}>
+                  Delete permanently
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base flex items-center gap-2">
             <Info className="h-4 w-4" /> About
           </CardTitle>
         </CardHeader>
@@ -126,6 +224,16 @@ export default function Settings() {
             <span>Backend</span>
             <span className="truncate font-mono">{apiBase ? new URL(apiBase).host : "not configured"}</span>
           </div>
+          {usage ? (
+            <div className="flex justify-between gap-4">
+              <span>Spotify API calls today</span>
+              <span className="font-mono">
+                {usage.calls.toLocaleString()}
+                {usage.rate_limited ? ` · ${usage.rate_limited} rate-limited` : ""}
+                {usage.blocked_until ? " · paused" : ""}
+              </span>
+            </div>
+          ) : null}
         </CardContent>
       </Card>
     </div>

@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 import time
@@ -11,9 +12,11 @@ load_dotenv("backend/.env")
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
+from . import budget
 from .config import Settings
 import psycopg
 from spotipy.exceptions import SpotifyException
@@ -22,6 +25,9 @@ from .db import delete_tokens, get_authorized_at, get_tokens, init_db
 from .history import (
     collect_recent_plays,
     compute_listening_stats,
+    delete_user_plays,
+    iter_plays,
+    query_play_table,
     compute_streak,
     count_plays,
     fetch_play_days,
@@ -33,6 +39,17 @@ from .history import (
     play_dates,
     remove_recent_duplicates,
     resolve_timezone,
+)
+from .snapshots import (
+    CALLS_PER_SNAPSHOT,
+    ENTITIES,
+    TIME_RANGES,
+    delete_user_snapshots,
+    init_snapshots,
+    iter_user_snapshots,
+    snapshot_taken,
+    take_snapshot,
+    top_history,
 )
 from .security import (
     build_session_callback_url,
@@ -93,7 +110,10 @@ REAUTH_AFTER_DAYS = 180  # Spotify refresh tokens expire 6 months after sign-in.
 async def json_errors(request: Request, call_next):
     """Turn unhandled errors into JSON the dashboard can act on (registered inside CORS)."""
     try:
-        return await call_next(request)
+        response = await call_next(request)
+        if budget.has_pending():
+            await run_in_threadpool(budget.flush, settings)
+        return response
     except ReconnectRequired:
         return JSONResponse(
             {"detail": "Spotify sign-in expired. Reconnect Spotify.", "reconnect_required": True}, status_code=401
@@ -145,6 +165,8 @@ def startup() -> None:
     settings.validate()
     init_db(settings)
     init_history(settings)
+    init_snapshots(settings)
+    budget.init_store(settings)
 
 
 def _extract_bearer_token(authorization: str | None) -> str:
@@ -440,6 +462,8 @@ def _collect_user(spotify_user_id: str, *, force: bool = False) -> int:
     now = time.monotonic()
     if not force and now - _last_collect_user.get(spotify_user_id, -1e9) < COLLECT_USER_MIN_INTERVAL_SECONDS:
         return 0
+    if budget.blocked():
+        return 0
     _last_collect_user[spotify_user_id] = now
     try:
         return collect_recent_plays(settings, spotify_user_id)
@@ -460,10 +484,28 @@ def internal_collect() -> dict:
     if now - _last_collect_all < COLLECT_ALL_MIN_INTERVAL_SECONDS:
         return {"ok": True, "status": "skipped"}
     _last_collect_all = now
+    budget.load(settings)  # adopt a rate-limit block recorded before the last sleep
+    if budget.blocked():
+        logger.warning("Collection skipped: Spotify rate limit block in effect")
+        return {"ok": True, "status": "skipped"}
     users = list_user_ids(settings)
     inserted = sum(_collect_user(user_id, force=True) for user_id in users)
-    logger.info("Collected %s new plays for %s users", inserted, len(users))
+    snapshots = sum(_snapshot_user(user_id) for user_id in users)
+    logger.info("Collected %s new plays and %s top-list snapshots for %s users", inserted, snapshots, len(users))
     return {"ok": True, "status": "collected"}
+
+
+def _snapshot_user(spotify_user_id: str) -> int:
+    """Take today's top-list snapshot once per user per UTC day. Never raises."""
+    today = datetime.now(timezone.utc).date()
+    try:
+        if snapshot_taken(settings, spotify_user_id, today) or not budget.can_spend(CALLS_PER_SNAPSHOT):
+            return 0
+        sp, _ = get_spotify_client_for_user(settings, spotify_user_id)
+        return 1 if take_snapshot(settings, sp, spotify_user_id, today) else 0
+    except Exception as exc:
+        logger.warning("Top-list snapshot failed for one user: %s", type(exc).__name__)
+        return 0
 
 
 @app.get("/stats/listening")
@@ -512,3 +554,91 @@ def import_streaming_history(
         "inserted": inserted,
         "replaced_estimates": replaced,
     }
+
+
+@app.get("/stats/plays")
+def stats_plays(
+    group: str = "track",
+    sort: str = "plays",
+    days: int = 0,
+    q: str | None = None,
+    limit: int = 100,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict:
+    """Personal play counts, minutes and skip rates per track, artist or album (days=0: all time)."""
+    spotify_user_id = _current_user_id(authorization)
+    since = None if days <= 0 else datetime.now(timezone.utc) - timedelta(days=min(days, 3650))
+    data = query_play_table(settings, spotify_user_id, group=group, sort=sort, since=since, q=q, limit=limit)
+    # Whether any imported history exists at all, independent of the range and search.
+    data["has_skip_data"] = count_plays(settings, spotify_user_id).get("import", 0) > 0
+    return {"ok": True, "data": data}
+
+
+@app.get("/stats/top-history")
+def stats_top_history(
+    entity: str = "artists",
+    time_range: str = "short_term",
+    days: int = 90,
+    limit: int = 10,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict:
+    """Daily rank history of Spotify's top lists, saved by the hourly job."""
+    spotify_user_id = _current_user_id(authorization)
+    if entity not in ENTITIES or time_range not in TIME_RANGES:
+        raise HTTPException(status_code=400, detail="Unknown entity or time range.")
+    data = top_history(settings, spotify_user_id, entity, time_range, days=max(7, min(days, 3650)), limit=max(1, min(limit, 25)))
+    return {"ok": True, "data": data}
+
+
+@app.get("/stats/api-usage")
+def stats_api_usage(authorization: str | None = Header(default=None, alias="Authorization")) -> dict:
+    _current_user_id(authorization)
+    return {"ok": True, "data": budget.usage()}
+
+
+EXPORT_CHUNK_LINES = 1000
+
+
+@app.get("/me/export")
+def export_my_data(authorization: str | None = Header(default=None, alias="Authorization")) -> StreamingResponse:
+    """Everything stored about the signed-in user, as JSON Lines (one record per line)."""
+    spotify_user_id = _current_user_id(authorization)
+    authorized_at = get_authorized_at(settings, spotify_user_id)
+
+    def records():
+        yield {"type": "account", "spotify_user_id": spotify_user_id,
+               "authorized_at": authorized_at.isoformat() if authorized_at else None}
+        for play in iter_plays(settings, spotify_user_id):
+            yield {"type": "play", **play}
+        for snap in iter_user_snapshots(settings, spotify_user_id):
+            yield {"type": "top_snapshot", **snap}
+
+    def lines():
+        # About 1,000 lines per chunk: each chunk costs a threadpool hop, so per-line yields
+        # made large exports CPU-bound.
+        batch = []
+        for record in records():
+            batch.append(json.dumps(record))
+            if len(batch) >= EXPORT_CHUNK_LINES:
+                yield "\n".join(batch) + "\n"
+                batch = []
+        if batch:
+            yield "\n".join(batch) + "\n"
+
+    return StreamingResponse(
+        lines(),
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": 'attachment; filename="spotify-site-data.jsonl"'},
+    )
+
+
+@app.delete("/me/data")
+def delete_my_data(authorization: str | None = Header(default=None, alias="Authorization")) -> dict:
+    """Delete every stored play, snapshot and token for the signed-in user (signs them out)."""
+    spotify_user_id = _current_user_id(authorization)
+    # Tokens first: collection, snapshots and token refresh only write while the token row exists.
+    delete_tokens(settings, spotify_user_id)
+    plays = delete_user_plays(settings, spotify_user_id)
+    snapshots = delete_user_snapshots(settings, spotify_user_id)
+    _last_collect_user.pop(spotify_user_id, None)
+    return {"ok": True, "plays_deleted": plays, "snapshots_deleted": snapshots}

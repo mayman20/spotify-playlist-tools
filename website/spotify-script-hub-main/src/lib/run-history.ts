@@ -57,3 +57,12 @@ export function finishLocalRun(id: string, status: Exclude<LocalRunStatus, "runn
     ),
   );
 }
+
+/** Forget this browser's run history (used when the user deletes their data). */
+export function clearLocalRuns(): void {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Storage unavailable: nothing to clear.
+  }
+}

@@ -11,6 +11,7 @@ import ScriptDetail from "./pages/ScriptDetail";
 import Runs from "./pages/Runs";
 import Settings from "./pages/Settings";
 import Library from "./pages/Library";
+import PlayCounts from "./pages/PlayCounts";
 import NotFound from "./pages/NotFound";
 import { DashboardLayout } from "./components/DashboardLayout";
 import { captureSessionTokenFromUrl } from "./lib/api";
@@ -36,6 +37,7 @@ const App = () => {
               <Route path="/scripts/:scriptId" element={<ScriptDetail />} />
               <Route path="/runs" element={<Runs />} />
               <Route path="/library" element={<Library />} />
+              <Route path="/plays" element={<PlayCounts />} />
               <Route path="/settings" element={<Settings />} />
             </Route>
             <Route path="*" element={<NotFound />} />

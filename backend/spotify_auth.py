@@ -6,8 +6,9 @@ from urllib.parse import urlencode
 import httpx
 import spotipy
 
+from . import budget
 from .config import Settings
-from .db import get_tokens, is_expired, mark_authorized, upsert_tokens
+from .db import get_tokens, is_expired, mark_authorized, update_refreshed_tokens, upsert_tokens
 from .security import hash_session_key, new_session_key
 
 
@@ -107,7 +108,7 @@ def get_spotify_client_for_user(settings: Settings, spotify_user_id: str) -> tup
     if not row:
         raise ReconnectRequired("No stored Spotify tokens for user.")
     if not is_expired(row["expires_at"]):
-        return spotipy.Spotify(auth=row["access_token"]), row
+        return _client(row["access_token"]), row
 
     # One refresh per user at a time; concurrent dashboard requests reuse the winner's token.
     with _refresh_locks[spotify_user_id]:
@@ -115,8 +116,13 @@ def get_spotify_client_for_user(settings: Settings, spotify_user_id: str) -> tup
         if not row or not row["refresh_token"]:
             raise ReconnectRequired("No stored Spotify tokens for user.")
         if not is_expired(row["expires_at"]):
-            return spotipy.Spotify(auth=row["access_token"]), row
+            return _client(row["access_token"]), row
         return _refresh_and_store(settings, row)
+
+
+def _client(access_token: str) -> spotipy.Spotify:
+    # The shared session counts calls for the budget and never sleeps on a 429's Retry-After.
+    return spotipy.Spotify(auth=access_token, requests_session=budget.session(), requests_timeout=20)
 
 
 def _refresh_and_store(settings: Settings, row: dict) -> tuple[spotipy.Spotify, dict]:
@@ -130,13 +136,14 @@ def _refresh_and_store(settings: Settings, row: dict) -> tuple[spotipy.Spotify, 
     access_token = refreshed["access_token"]
     refresh_token = refreshed.get("refresh_token") or row["refresh_token"]
     expires_in = int(refreshed.get("expires_in", 3600))
-    upsert_tokens(
-        settings=settings,
-        spotify_user_id=row["spotify_user_id"],
-        display_name=row["display_name"] or row["spotify_user_id"],
-        access_token=access_token,
-        refresh_token=refresh_token,
-        expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in),
-        session_key_hash=row.get("session_key_hash"),
+    updated = update_refreshed_tokens(
+        settings,
+        row["spotify_user_id"],
+        access_token,
+        refresh_token,
+        datetime.now(timezone.utc) + timedelta(seconds=expires_in),
     )
-    return spotipy.Spotify(auth=access_token), row
+    if not updated:
+        # The account was deleted (DELETE /me/data or logout) while this refresh was in flight.
+        raise ReconnectRequired("Account no longer exists.")
+    return _client(access_token), row

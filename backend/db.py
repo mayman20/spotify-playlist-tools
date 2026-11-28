@@ -177,6 +177,46 @@ def upsert_tokens(
                 conn.commit()
 
 
+def update_refreshed_tokens(
+    settings: Settings, spotify_user_id: str, access_token: str, refresh_token: str, expires_at: datetime
+) -> int:
+    """Store refreshed tokens only if the user still exists. Returns rows updated (0 or 1).
+
+    Unlike upsert_tokens this never inserts, so a refresh racing DELETE /me/data cannot bring a
+    deleted account back.
+    """
+    access_enc = _encrypt_token(settings, access_token)
+    refresh_enc = _encrypt_token(settings, refresh_token)
+    if _use_sqlite(settings):
+        with sqlite3.connect(_sqlite_path(settings)) as conn:
+            cur = conn.execute(
+                "UPDATE spotify_user_tokens SET access_token = ?, refresh_token = ?, expires_at = ?, updated_at = ?"
+                " WHERE spotify_user_id = ?",
+                (access_enc, refresh_enc, expires_at.isoformat(), datetime.now(timezone.utc).isoformat(), spotify_user_id),
+            )
+            return cur.rowcount
+    with psycopg.connect(settings.database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE spotify_user_tokens SET access_token = %s, refresh_token = %s, expires_at = %s, updated_at = NOW()"
+                " WHERE spotify_user_id = %s",
+                (access_enc, refresh_enc, expires_at, spotify_user_id),
+            )
+            conn.commit()
+            return cur.rowcount
+
+
+def account_exists(settings: Settings, spotify_user_id: str) -> bool:
+    if _use_sqlite(settings):
+        with sqlite3.connect(_sqlite_path(settings)) as conn:
+            row = conn.execute("SELECT 1 FROM spotify_user_tokens WHERE spotify_user_id = ?", (spotify_user_id,)).fetchone()
+        return row is not None
+    with psycopg.connect(settings.database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM spotify_user_tokens WHERE spotify_user_id = %s", (spotify_user_id,))
+            return cur.fetchone() is not None
+
+
 def get_tokens(settings: Settings, spotify_user_id: str) -> dict | None:
     if _use_sqlite(settings):
         with sqlite3.connect(_sqlite_path(settings)) as conn:
