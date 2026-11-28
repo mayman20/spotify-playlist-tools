@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ScriptCard } from "@/components/ScriptCard";
 import { scripts } from "@/lib/mock-data";
+import { ListeningExplorer } from "@/components/ListeningExplorer";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import {
   fetchGenrePlaylistRecommendations,
@@ -8,7 +9,6 @@ import {
   fetchTopStats,
   fetchTrackLongevity,
   fetchRecentlyPlayed,
-  fetchListeningPattern,
   searchArtists,
   fetchArtistCatalog,
   fetchGenreBreakdown,
@@ -96,18 +96,6 @@ type RecentTrack = {
   played_at: string;
 };
 
-type ListeningPattern = {
-  source: "recently_played" | "saved_tracks_added_at";
-  note: string | null;
-  timezone: string;
-  total_events: number;
-  max_cell: number;
-  has_enough_data: boolean;
-  day_labels: string[];
-  hours: number[];
-  grid: number[][];
-};
-
 type ArtistResult = {
   id: string;
   name: string;
@@ -167,13 +155,6 @@ const RANGE_BADGE_LABELS: Record<"short_term" | "medium_term" | "long_term", str
   long_term: "1Y",
 };
 
-function formatHourLabel(hour: number): string {
-  const normalized = ((hour % 24) + 24) % 24;
-  const suffix = normalized >= 12 ? "PM" : "AM";
-  const base = normalized % 12 || 12;
-  return `${base}${suffix}`;
-}
-
 // ── Component ──────────────────────────────────────────────────────────────
 
 export default function Dashboard() {
@@ -199,8 +180,6 @@ export default function Dashboard() {
   const [loadingRecent, setLoadingRecent] = useState(false);
   const [recentError, setRecentError] = useState("");
   const [showAllRecent, setShowAllRecent] = useState(false);
-  const [listeningPattern, setListeningPattern] = useState<ListeningPattern | null>(null);
-  const [loadingPattern, setLoadingPattern] = useState(false);
 
   // Artist catalog search
   const [artistQuery, setArtistQuery] = useState("");
@@ -277,12 +256,6 @@ export default function Dashboard() {
       })
       .finally(() => setLoadingRecent(false));
 
-    setLoadingPattern(true);
-    fetchListeningPattern()
-      .then((resp) => setListeningPattern(resp.data))
-      .catch(() => setListeningPattern(null))
-      .finally(() => setLoadingPattern(false));
-
     setLoadingGenreBreakdown(true);
     fetchGenreBreakdown()
       .then((resp) => setGenreBreakdown(resp.data))
@@ -333,14 +306,6 @@ export default function Dashboard() {
     : (topStats?.top_tracks || []).slice(0, 5);
   const visibleLongevity = showAllLongevity ? longevityTracks.slice(0, 25) : longevityTracks.slice(0, 5);
   const visibleRecent = showAllRecent ? recentTracks.slice(0, 25) : recentTracks.slice(0, 5);
-  const listeningDayTotals = listeningPattern
-    ? listeningPattern.day_labels.map((day, idx) => ({
-        day,
-        total: (listeningPattern.grid[idx] || []).reduce((acc, n) => acc + n, 0),
-      }))
-    : [];
-  const maxDayTotal = Math.max(...listeningDayTotals.map((d) => d.total), 1);
-
   // ── Handlers ─────────────────────────────────────────────────────────────
 
   function selectArtist(artist: ArtistResult) {
@@ -552,8 +517,11 @@ export default function Dashboard() {
             </Card>
           </div>
 
-          {/* ── Genre Breakdown + Listening Pattern Explorer ────────────────────────── */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* ── Listening Explorer ─────────────────────────────────────── */}
+          <ListeningExplorer />
+
+          {/* ── Genre Breakdown ────────────────────────────────────────── */}
+          <div className="grid grid-cols-1 gap-4">
             {/* Genre Breakdown Pie */}
             <Card>
               <CardHeader>
@@ -606,84 +574,6 @@ export default function Dashboard() {
               </CardContent>
             </Card>
 
-            {/* Listening Pattern Explorer */}
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-base">Listening Pattern Explorer</CardTitle>
-                <p className="text-xs text-muted-foreground">
-                  Heatmap of play events by weekday/hour ({listeningPattern?.timezone || "UTC"}).
-                </p>
-              </CardHeader>
-              <CardContent>
-                {loadingPattern ? (
-                  <p className="text-sm text-muted-foreground">Loading listening pattern...</p>
-                ) : listeningPattern ? (
-                  <>
-                    {listeningPattern.note ? (
-                      <p className="text-xs text-muted-foreground">{listeningPattern.note}</p>
-                    ) : null}
-                    {!listeningPattern.has_enough_data ? (
-                      <p className="text-xs text-muted-foreground">
-                        Limited recent history ({listeningPattern.total_events} events). Heatmap may be sparse.
-                      </p>
-                    ) : null}
-                    <div className="md:hidden space-y-2">
-                      {listeningDayTotals.map((d) => (
-                        <div key={d.day} className="flex items-center gap-2">
-                          <span className="w-8 text-xs text-muted-foreground">{d.day}</span>
-                          <div className="flex-1 h-2 rounded bg-zinc-900/70 overflow-hidden">
-                            <div
-                              className="h-full bg-green-500/70"
-                              style={{ width: `${Math.round((d.total / maxDayTotal) * 100)}%` }}
-                            />
-                          </div>
-                          <span className="w-7 text-right text-xs text-muted-foreground">{d.total}</span>
-                        </div>
-                      ))}
-                      <p className="text-[11px] text-muted-foreground">
-                        Mobile summary view shown. Expand on desktop for hour-by-hour heatmap.
-                      </p>
-                    </div>
-                    <div className="hidden md:block overflow-x-auto">
-                      <div className="min-w-[760px]">
-                        <div className="grid grid-cols-[70px_repeat(24,minmax(20px,1fr))] gap-1 items-center text-[10px] text-muted-foreground mb-1">
-                          <div />
-                          {Array.from({ length: 24 }).map((_, hour) => (
-                            <div key={`h-${hour}`} className="text-center">
-                              {hour % 3 === 0 ? formatHourLabel(hour) : ""}
-                            </div>
-                          ))}
-                        </div>
-
-                        {listeningPattern.day_labels.map((day, dayIdx) => (
-                          <div key={day} className="grid grid-cols-[70px_repeat(24,minmax(20px,1fr))] gap-1 items-center mb-1">
-                            <div className="text-xs text-muted-foreground pr-2">{day}</div>
-                            {(listeningPattern.grid[dayIdx] || []).map((count, hourIdx) => {
-                              const max = Math.max(listeningPattern.max_cell, 1);
-                              const alpha = count > 0 ? 0.15 + (count / max) * 0.75 : 0.05;
-                              return (
-                                <div
-                                  key={`${day}-${hourIdx}`}
-                                  title={`${day} ${formatHourLabel(hourIdx)} - ${count} plays`}
-                                  className="h-4 rounded-sm border border-zinc-800"
-                                  style={{ backgroundColor: `rgba(34, 197, 94, ${alpha.toFixed(3)})` }}
-                                />
-                              );
-                            })}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      Source: {listeningPattern.source === "recently_played" ? "Recently played" : "Liked track add-times"} ·
-                      Total events analyzed: {listeningPattern.total_events}. Each cell = number of plays in that day/hour slot.
-                    </p>
-                  </>
-                ) : (
-                  <p className="text-sm text-muted-foreground">Listening pattern unavailable right now.</p>
-                )}
-              </CardContent>
-            </Card>
           </div>
 
           {/* ── Artist Catalog Depth ────────────────────────────────────── */}

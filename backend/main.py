@@ -1,5 +1,7 @@
 import logging
 import re
+import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote_plus
 
 from dotenv import load_dotenv
@@ -14,6 +16,18 @@ from pydantic import BaseModel
 
 from .config import Settings
 from .db import delete_tokens, get_tokens, init_db
+from .history import (
+    collect_recent_plays,
+    compute_listening_stats,
+    count_plays,
+    earliest_played_at,
+    fetch_plays,
+    init_history,
+    insert_plays,
+    list_user_ids,
+    parse_extended_history,
+    resolve_timezone,
+)
 from .security import (
     build_session_callback_url,
     frontend_origins,
@@ -77,6 +91,7 @@ app.add_middleware(
 def startup() -> None:
     settings.validate()
     init_db(settings)
+    init_history(settings)
 
 
 def _extract_bearer_token(authorization: str | None) -> str:
@@ -354,3 +369,80 @@ def run_archive_stale(
     prefix = body.prefix if body else "[Archive]"
     result = run_archive_stale_playlists(sp, max_freshness_score=threshold, prefix=prefix)
     return {"ok": True, "script": "archive_stale_playlists", "result": result}
+
+
+# ── Listening history ──────────────────────────────────────────────────────────
+
+COLLECT_ALL_MIN_INTERVAL_SECONDS = 600
+COLLECT_USER_MIN_INTERVAL_SECONDS = 300
+IMPORT_MAX_ENTRIES_PER_REQUEST = 20_000
+_last_collect_all = 0.0
+_last_collect_user: dict[str, float] = {}
+
+
+def _collect_user(spotify_user_id: str, *, force: bool = False) -> int:
+    """Collect one user's recent plays at most every 5 minutes. Never raises."""
+    now = time.monotonic()
+    if not force and now - _last_collect_user.get(spotify_user_id, -1e9) < COLLECT_USER_MIN_INTERVAL_SECONDS:
+        return 0
+    _last_collect_user[spotify_user_id] = now
+    try:
+        return collect_recent_plays(settings, spotify_user_id)
+    except Exception as exc:  # token revoked, Spotify outage, etc.; the next run retries
+        logger.warning("Play collection failed for one user: %s", type(exc).__name__)
+        return 0
+
+
+@app.post("/internal/collect")
+def internal_collect() -> dict:
+    """Save recent plays for every signed-in user. Called hourly by the Claire timer.
+
+    Unauthenticated on purpose: it only writes data Spotify already holds, returns no user
+    data, and is throttled to one run per 10 minutes per server process.
+    """
+    global _last_collect_all
+    now = time.monotonic()
+    if now - _last_collect_all < COLLECT_ALL_MIN_INTERVAL_SECONDS:
+        return {"ok": True, "status": "skipped"}
+    _last_collect_all = now
+    users = list_user_ids(settings)
+    inserted = sum(_collect_user(user_id, force=True) for user_id in users)
+    logger.info("Collected %s new plays for %s users", inserted, len(users))
+    return {"ok": True, "status": "collected"}
+
+
+@app.get("/stats/listening")
+def stats_listening(
+    days: int = 30,
+    tz: str | None = None,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict:
+    spotify_user_id = _current_user_id(authorization)
+    days = max(7, min(days, 365))
+    _collect_user(spotify_user_id)
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=max(days, 30) + 2)
+    plays = fetch_plays(settings, spotify_user_id, since=since)
+    data = compute_listening_stats(plays, resolve_timezone(tz), now, days=days)
+    data["stored_plays"] = count_plays(settings, spotify_user_id)
+    return {"ok": True, "data": data}
+
+
+class HistoryImportRequest(BaseModel):
+    entries: list[dict]
+
+
+@app.post("/import/streaming-history")
+def import_streaming_history(
+    body: HistoryImportRequest,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict:
+    """Import a chunk of Spotify Extended Streaming History entries (the frontend splits files)."""
+    spotify_user_id = _current_user_id(authorization)
+    if len(body.entries) > IMPORT_MAX_ENTRIES_PER_REQUEST:
+        raise HTTPException(status_code=413, detail=f"Send at most {IMPORT_MAX_ENTRIES_PER_REQUEST} entries per request.")
+    # Stop at the first collector-saved play so imported and collected plays never overlap.
+    cutoff = earliest_played_at(settings, spotify_user_id, source="recent")
+    plays = parse_extended_history(body.entries, before=cutoff)
+    inserted = insert_plays(settings, spotify_user_id, plays)
+    return {"ok": True, "received": len(body.entries), "music_plays": len(plays), "inserted": inserted}

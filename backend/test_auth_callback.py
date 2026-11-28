@@ -75,5 +75,53 @@ class AuthCallbackErrorTests(unittest.TestCase):
         self.assertNotIn("secret-ish detail", "".join(logs.output))
 
 
+class HistoryEndpointTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(main.app)  # startup creates tables in the temp SQLite DB
+        self.client.__enter__()
+        main._last_collect_all = 0.0
+        main._last_collect_user.clear()
+
+    def tearDown(self):
+        self.client.__exit__(None, None, None)
+
+    def test_internal_collect_runs_then_throttles(self):
+        with patch.object(main, "list_user_ids", return_value=["u1", "u2"]), patch.object(
+            main, "collect_recent_plays", return_value=3
+        ) as collect:
+            first = self.client.post("/internal/collect").json()
+            second = self.client.post("/internal/collect").json()
+        self.assertEqual(first, {"ok": True, "status": "collected"})
+        self.assertEqual(second, {"ok": True, "status": "skipped"})
+        self.assertEqual(collect.call_count, 2)
+
+    def test_collect_failure_for_one_user_does_not_break_run(self):
+        with patch.object(main, "list_user_ids", return_value=["bad", "good"]), patch.object(
+            main, "collect_recent_plays", side_effect=[RuntimeError("revoked"), 2]
+        ), self.assertLogs("uvicorn.error", "WARNING"):
+            resp = self.client.post("/internal/collect")
+        self.assertEqual(resp.status_code, 200)
+
+    def test_listening_and_import_require_session(self):
+        self.assertEqual(self.client.get("/stats/listening").status_code, 401)
+        self.assertEqual(self.client.post("/import/streaming-history", json={"entries": []}).status_code, 401)
+
+    def test_import_and_listening_for_signed_in_user(self):
+        entries = [{"ts": "2026-11-01T12:03:00Z", "ms_played": 180_000, "master_metadata_track_name": "Song",
+                    "master_metadata_album_artist_name": "Artist"}]
+        with patch.object(main, "_current_user_id", return_value="u9"), patch.object(
+            main, "collect_recent_plays", return_value=0
+        ):
+            imported = self.client.post("/import/streaming-history", json={"entries": entries}).json()
+            again = self.client.post("/import/streaming-history", json={"entries": entries}).json()
+            stats = self.client.get("/stats/listening", params={"days": 400, "tz": "America/Chicago"}).json()
+        self.assertEqual(imported["inserted"], 1)
+        self.assertEqual(again["inserted"], 0)
+        self.assertEqual(stats["data"]["days"], 365)
+        self.assertEqual(stats["data"]["timezone"], "America/Chicago")
+        self.assertEqual(stats["data"]["stored_plays"], {"import": 1})
+        self.assertFalse(stats["data"]["minutes_are_estimates"])
+
+
 if __name__ == "__main__":
     unittest.main()

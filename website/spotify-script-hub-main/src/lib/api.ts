@@ -483,3 +483,74 @@ export function captureSessionTokenFromUrl(): boolean {
   window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
   return true;
 }
+
+export type ListeningStats = {
+  timezone: string;
+  days: number;
+  totals: {
+    today_minutes: number;
+    week_minutes: number;
+    prev_week_minutes: number;
+    week_change: number | null;
+    month_minutes: number;
+    week_plays: number;
+    window_minutes: number;
+    window_plays: number;
+    daily_average_minutes: number;
+  };
+  streak_days: number;
+  daily: { date: string; label: string; minutes: number; plays: number }[];
+  heatmap: { day_labels: string[]; grid: number[][]; max_cell: number };
+  peak: { day: string; hour: number } | null;
+  dayparts: { name: string; minutes: number; share: number }[];
+  top_tracks: { name: string; artist: string; track_id: string | null; minutes: number; plays: number }[];
+  top_artists: { name: string; minutes: number }[];
+  tracking_since: string | null;
+  sources: string[];
+  minutes_are_estimates: boolean;
+  stored_plays: Record<string, number>;
+};
+
+export async function fetchListeningStats(days = 30): Promise<ListeningStats> {
+  const token = getSessionToken();
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "America/New_York";
+  const params = new URLSearchParams({ days: String(days), tz });
+  const resp = await fetch(`${API_BASE}/stats/listening?${params}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch listening stats: ${resp.status}`);
+  }
+  return (await resp.json()).data;
+}
+
+const IMPORT_CHUNK_SIZE = 5000;
+
+/** Upload Spotify Extended Streaming History JSON files in chunks. Calls onProgress after each chunk. */
+export async function importStreamingHistory(
+  files: File[],
+  onProgress: (done: number, total: number) => void,
+): Promise<{ received: number; musicPlays: number; inserted: number }> {
+  const token = getSessionToken();
+  const entries: unknown[] = [];
+  for (const file of files) {
+    const parsed = JSON.parse(await file.text());
+    if (!Array.isArray(parsed)) throw new Error(`${file.name} is not a Spotify streaming history file.`);
+    entries.push(...parsed);
+  }
+  const totals = { received: 0, musicPlays: 0, inserted: 0 };
+  for (let start = 0; start < entries.length; start += IMPORT_CHUNK_SIZE) {
+    const resp = await fetch(`${API_BASE}/import/streaming-history`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ entries: entries.slice(start, start + IMPORT_CHUNK_SIZE) }),
+    });
+    if (!resp.ok) throw new Error((await resp.text()) || `Import failed: ${resp.status}`);
+    const data = await resp.json();
+    totals.received += data.received;
+    totals.musicPlays += data.music_plays;
+    totals.inserted += data.inserted;
+    onProgress(Math.min(start + IMPORT_CHUNK_SIZE, entries.length), entries.length);
+  }
+  return totals;
+}
