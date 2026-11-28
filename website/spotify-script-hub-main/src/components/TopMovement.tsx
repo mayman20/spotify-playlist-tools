@@ -32,7 +32,8 @@ function RankSparkline({ ranks }: { ranks: (number | null)[] }) {
     <div className="h-6 w-20" aria-hidden="true">
       <ResponsiveContainer width="100%" height="100%">
         <LineChart data={data} margin={{ top: 2, right: 2, bottom: 2, left: 2 }}>
-          <YAxis hide reversed domain={[1, 50]} />
+          {/* Each item on its own scale so a move of a few places is visible. */}
+          <YAxis hide reversed domain={["dataMin - 1", "dataMax + 1"]} />
           <Line type="monotone" dataKey="rank" stroke="hsl(var(--primary))" strokeWidth={2} dot={false} isAnimationActive={false} />
         </LineChart>
       </ResponsiveContainer>

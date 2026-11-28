@@ -175,7 +175,8 @@ export default function Settings() {
             <Database className="h-4 w-4" /> Your data
           </CardTitle>
           <CardDescription>
-            The site stores your plays (saved hourly and from imports), daily top-list snapshots and your Spotify sign-in.
+            The site stores your plays (saved hourly and from imports), daily top-list snapshots, an index of your Liked
+            Songs and your Spotify sign-in.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-wrap gap-2">
@@ -192,7 +193,8 @@ export default function Settings() {
               <AlertDialogHeader>
                 <AlertDialogTitle>Delete everything the site stores about you?</AlertDialogTitle>
                 <AlertDialogDescription>
-                  This permanently deletes your saved plays, imported history and top-list snapshots, and signs you out.
+                  This permanently deletes your saved plays, imported history, top-list snapshots and Liked Songs index,
+                  and signs you out.
                   Your Spotify account and playlists are not touched. Download your data first if you want a copy. Type
                   DELETE to confirm.
                 </AlertDialogDescription>

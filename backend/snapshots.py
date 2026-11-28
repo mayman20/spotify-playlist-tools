@@ -12,8 +12,8 @@ import json
 from datetime import date, datetime, timedelta, timezone
 
 from .config import Settings
-from .db import _use_sqlite, account_exists
-from .history import _execute
+from .db import _use_sqlite
+from .history import _execute, transaction
 
 ENTITIES = ("artists", "tracks")
 TIME_RANGES = ("short_term", "medium_term", "long_term")
@@ -76,21 +76,20 @@ def take_snapshot(settings: Settings, sp, spotify_user_id: str, day: date) -> in
                     ids.append(row[1])
                     meta_rows[(entity, row[1])] = row
             snapshot_rows.append((spotify_user_id, day.isoformat(), entity, time_range, json.dumps(ids), stored_at))
-    if not account_exists(settings, spotify_user_id):
-        return 0  # deleted while the lists were being fetched
-    _execute(
-        settings,
-        "INSERT INTO entity_meta (kind, id, name, subtitle, image_url, updated_at) VALUES (%s, %s, %s, %s, %s, %s)"
-        " ON CONFLICT (kind, id) DO UPDATE SET name = EXCLUDED.name, subtitle = EXCLUDED.subtitle,"
-        " image_url = EXCLUDED.image_url, updated_at = EXCLUDED.updated_at",
-        many=list(meta_rows.values()),
-    )
-    _execute(
-        settings,
-        "INSERT INTO top_snapshots (spotify_user_id, snap_date, entity, time_range, item_ids, fetched_at)"
-        " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (spotify_user_id, snap_date, entity, time_range) DO NOTHING",
-        many=snapshot_rows,
-    )
+    with transaction(settings) as tx:
+        if not tx.account_locked(spotify_user_id):
+            return 0  # deleted while the lists were being fetched
+        tx.executemany(
+            "INSERT INTO entity_meta (kind, id, name, subtitle, image_url, updated_at) VALUES (%s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT (kind, id) DO UPDATE SET name = EXCLUDED.name, subtitle = EXCLUDED.subtitle,"
+            " image_url = EXCLUDED.image_url, updated_at = EXCLUDED.updated_at",
+            list(meta_rows.values()),
+        )
+        tx.executemany(
+            "INSERT INTO top_snapshots (spotify_user_id, snap_date, entity, time_range, item_ids, fetched_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (spotify_user_id, snap_date, entity, time_range) DO NOTHING",
+            snapshot_rows,
+        )
     return len(snapshot_rows)
 
 
@@ -176,4 +175,5 @@ def iter_user_snapshots(settings: Settings, spotify_user_id: str):
 
 
 def delete_user_snapshots(settings: Settings, spotify_user_id: str) -> int:
+    """Snapshots only; entity_meta is shared catalog metadata (names, images), not user data."""
     return _execute(settings, "DELETE FROM top_snapshots WHERE spotify_user_id = %s", (spotify_user_id,))

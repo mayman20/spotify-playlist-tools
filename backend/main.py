@@ -12,7 +12,7 @@ load_dotenv("backend/.env")
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
@@ -39,6 +39,17 @@ from .history import (
     play_dates,
     remove_recent_duplicates,
     resolve_timezone,
+)
+from .library import (
+    compute_timeline,
+    delete_user_library,
+    export_csv,
+    full_scans_since,
+    init_library,
+    iter_scans,
+    ledger_status,
+    liked_rows,
+    refresh_liked,
 )
 from .snapshots import (
     CALLS_PER_SNAPSHOT,
@@ -166,6 +177,7 @@ def startup() -> None:
     init_db(settings)
     init_history(settings)
     init_snapshots(settings)
+    init_library(settings)
     budget.init_store(settings)
 
 
@@ -491,8 +503,23 @@ def internal_collect() -> dict:
     users = list_user_ids(settings)
     inserted = sum(_collect_user(user_id, force=True) for user_id in users)
     snapshots = sum(_snapshot_user(user_id) for user_id in users)
-    logger.info("Collected %s new plays and %s top-list snapshots for %s users", inserted, snapshots, len(users))
+    liked = sum(_refresh_liked_user(user_id) for user_id in users)
+    logger.info(
+        "Collected %s new plays, %s top-list snapshots and %s new likes for %s users", inserted, snapshots, liked, len(users)
+    )
     return {"ok": True, "status": "collected"}
+
+
+def _refresh_liked_user(spotify_user_id: str) -> int:
+    """Hourly Liked Songs refresh: 1 call, or a budgeted full scan when due. Never raises."""
+    if budget.blocked():
+        return 0
+    try:
+        sp, _ = get_spotify_client_for_user(settings, spotify_user_id)
+        return refresh_liked(settings, sp, spotify_user_id, budget.can_spend, keep_going=lambda: not budget.blocked())["added"]
+    except Exception as exc:
+        logger.warning("Liked Songs refresh failed for one user: %s", type(exc).__name__)
+        return 0
 
 
 def _snapshot_user(spotify_user_id: str) -> int:
@@ -612,6 +639,17 @@ def export_my_data(authorization: str | None = Header(default=None, alias="Autho
             yield {"type": "play", **play}
         for snap in iter_user_snapshots(settings, spotify_user_id):
             yield {"type": "top_snapshot", **snap}
+        for track in liked_rows(settings, spotify_user_id, include_removed=True):
+            yield {
+                "type": "liked_song",
+                **{k: v for k, v in track.items() if k not in ("added_at", "removed_at", "scanned_at", "explicit")},
+                "explicit": None if track["explicit"] is None else bool(track["explicit"]),
+                "added_at": track["added_at"].isoformat(),
+                "removed_at": track["removed_at"].isoformat() if track["removed_at"] else None,
+                "scanned_at": track["scanned_at"].isoformat() if track["scanned_at"] else None,
+            }
+        for scan in iter_scans(settings, spotify_user_id):
+            yield {"type": "liked_scan", **scan}
 
     def lines():
         # About 1,000 lines per chunk: each chunk costs a threadpool hop, so per-line yields
@@ -640,5 +678,71 @@ def delete_my_data(authorization: str | None = Header(default=None, alias="Autho
     delete_tokens(settings, spotify_user_id)
     plays = delete_user_plays(settings, spotify_user_id)
     snapshots = delete_user_snapshots(settings, spotify_user_id)
+    liked = delete_user_library(settings, spotify_user_id)
     _last_collect_user.pop(spotify_user_id, None)
-    return {"ok": True, "plays_deleted": plays, "snapshots_deleted": snapshots}
+    _last_liked_refresh.pop(spotify_user_id, None)
+    return {"ok": True, "plays_deleted": plays, "snapshots_deleted": snapshots, "liked_deleted": liked}
+
+
+# ── Liked Songs (index, Time-Travel Map, ledger) ─────────────────────────────────
+
+LIKED_REFRESH_MIN_INTERVAL_SECONDS = 600
+# A manual "Refresh now" may run a full scan only within these limits (the daily count is read
+# from the scan log, so it survives restarts).
+MANUAL_SCAN_MAX_CALLS = 250          # about 12,500 liked songs
+MANUAL_FULL_SCANS_PER_DAY = 3
+_last_liked_refresh: dict[str, float] = {}
+
+
+@app.get("/library/liked/timeline")
+def liked_timeline(
+    tz: str | None = None,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict:
+    """Library growth, save lag, decade mix, time capsules and unlike history, plus backup status."""
+    spotify_user_id = _current_user_id(authorization)
+    zone = resolve_timezone(tz)
+    today = datetime.now(timezone.utc).astimezone(zone).date()
+    data = compute_timeline(liked_rows(settings, spotify_user_id, include_removed=True), today, zone)
+    data["ledger"] = ledger_status(settings, spotify_user_id)
+    return {"ok": True, "data": data}
+
+
+@app.post("/library/liked/refresh")
+def liked_refresh(authorization: str | None = Header(default=None, alias="Authorization")) -> dict:
+    """Refresh the Liked Songs index now (at most every 10 minutes per user)."""
+    spotify_user_id = _current_user_id(authorization)
+    now = time.monotonic()
+    if now - _last_liked_refresh.get(spotify_user_id, -1e9) < LIKED_REFRESH_MIN_INTERVAL_SECONDS:
+        raise HTTPException(status_code=429, detail="Refreshed recently; try again in a few minutes.")
+    if budget.blocked():
+        raise HTTPException(status_code=429, detail="Spotify asked us to slow down; try again later.")
+    _last_liked_refresh[spotify_user_id] = now
+    sp, _ = get_spotify_client_for_user(settings, spotify_user_id)
+    scans_today = full_scans_since(settings, spotify_user_id, datetime.now(timezone.utc) - timedelta(days=1))
+
+    def manual_budget(calls: int) -> bool:
+        return (
+            budget.can_spend(calls)
+            and calls <= MANUAL_SCAN_MAX_CALLS
+            and scans_today < MANUAL_FULL_SCANS_PER_DAY
+        )
+
+    result = refresh_liked(
+        settings, sp, spotify_user_id, manual_budget, manual=True, keep_going=lambda: not budget.blocked()
+    )
+    return {"ok": True, "data": result}
+
+
+@app.get("/library/liked/export.csv")
+def liked_export(authorization: str | None = Header(default=None, alias="Authorization")) -> Response:
+    """Liked Songs backup as CSV (newest first), with Spotify links and ISRCs."""
+    spotify_user_id = _current_user_id(authorization)
+    rows = liked_rows(settings, spotify_user_id)
+    status = ledger_status(settings, spotify_user_id)
+    headers = {
+        "Content-Disposition": 'attachment; filename="liked-songs.csv"',
+        "X-Indexed-Count": str(status["indexed"]),
+        "X-Spotify-Count": "" if status["spotify_total"] is None else str(status["spotify_total"]),
+    }
+    return Response(export_csv(rows), media_type="text/csv; charset=utf-8", headers=headers)

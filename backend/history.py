@@ -14,6 +14,7 @@ Minutes include every second listened, skips included.
 
 import sqlite3
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -80,6 +81,63 @@ def _execute(settings: Settings, sql: str, params: tuple = (), *, many: list[tup
             result = cur.fetchall() if fetch else cur.rowcount
             conn.commit()
             return result
+
+
+class Tx:
+    """One open transaction on SQLite or PostgreSQL. SQL uses %s placeholders."""
+
+    def __init__(self, handle, sqlite: bool):
+        self._h, self.sqlite = handle, sqlite
+
+    def _sql(self, sql: str) -> str:
+        return sql.replace("%s", "?") if self.sqlite else sql
+
+    def execute(self, sql: str, params: tuple = ()) -> int:
+        cur = self._h.execute(self._sql(sql), params) if self.sqlite else self._h.execute(sql, params)
+        return cur.rowcount
+
+    def executemany(self, sql: str, rows: list[tuple]) -> int:
+        if not rows:
+            return 0
+        if self.sqlite:
+            before = self._h.total_changes
+            self._h.executemany(self._sql(sql), rows)
+            return self._h.total_changes - before
+        self._h.executemany(sql, rows)
+        return max(self._h.rowcount, 0)
+
+    def fetchall(self, sql: str, params: tuple = ()) -> list:
+        if self.sqlite:
+            return self._h.execute(self._sql(sql), params).fetchall()
+        self._h.execute(sql, params)
+        return self._h.fetchall()
+
+    def account_locked(self, spotify_user_id: str) -> bool:
+        """True if the user's token row exists, locking it until commit (Postgres FOR SHARE;
+        SQLite's BEGIN IMMEDIATE already holds the write lock). DELETE /me/data deletes the
+        token row first, so it either waits for this transaction or makes this return False."""
+        sql = "SELECT 1 FROM spotify_user_tokens WHERE spotify_user_id = %s" + ("" if self.sqlite else " FOR SHARE")
+        return bool(self.fetchall(sql, (spotify_user_id,)))
+
+
+@contextmanager
+def transaction(settings: Settings):
+    """Run several statements atomically; commits on success, rolls back on error."""
+    if _use_sqlite(settings):
+        conn = sqlite3.connect(_sqlite_path(settings), timeout=30, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield Tx(conn, True)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        return
+    with psycopg.connect(settings.database_url) as conn:  # commits on clean exit, rolls back on error
+        with conn.cursor() as cur:
+            yield Tx(cur, False)
 
 
 def _as_utc(value) -> datetime:
