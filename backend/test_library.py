@@ -91,6 +91,9 @@ class ScanTests(unittest.TestCase):
         items = [saved(f"t{i}", "2026-11-01T10:00:00Z") for i in range(10)]
         fake = FakeLibrary(items, reported_total=12)  # Spotify counts 2 tracks it no longer returns
         self.assertEqual(library.refresh_liked(self.settings, fake, "u", lambda c: True, NOW)["kind"], "full")
+        status = library.ledger_status(self.settings, "u")
+        self.assertEqual((status["unavailable"], status["count_matches"]), (2, False))
+        self.assertIsNotNone(status["set_verified_at"])
         again = library.refresh_liked(self.settings, fake, "u", lambda c: True, NOW + timedelta(hours=1))
         self.assertEqual(again["kind"], "head")
 

@@ -28,10 +28,19 @@ const timeline = (total: number) => ({
   oldest_release: null,
   first_liked: track("first"),
   recently_removed: [track("gone", { removed_at: "2026-11-27T10:00:00+00:00" })],
-  ledger: { indexed: total, spotify_total: total, count_matches: true, last_refresh: "2026-11-28T15:00:00+00:00", set_verified_at: "2026-11-28T15:00:00+00:00" },
+  ledger: { indexed: total, spotify_total: total, count_matches: true, unavailable: 0, last_refresh: "2026-11-28T15:00:00+00:00", set_verified_at: "2026-11-28T15:00:00+00:00" },
 });
 
 describe("Liked Songs page", () => {
+  it("explains songs Spotify counts but no longer returns", async () => {
+    api.fetchLikedTimeline.mockResolvedValue({
+      ...timeline(3314),
+      ledger: { indexed: 3314, spotify_total: 3319, count_matches: false, unavailable: 5, last_refresh: "2026-11-28T19:04:00+00:00", set_verified_at: "2026-11-28T19:04:00+00:00" },
+    });
+    render(<LikedSongs />);
+    expect(await screen.findByText(/Spotify also counts 5 songs it no longer returns/)).toBeInTheDocument();
+  });
+
   it("shows unlike history for a scanned library that is now empty", async () => {
     api.fetchLikedTimeline.mockResolvedValue({ ...timeline(0), time_capsules: [], top_artists: [] });
     render(<LikedSongs />);
@@ -57,7 +66,7 @@ describe("Liked Songs page", () => {
   });
 
   it("explains an unscanned index and refreshes on request", async () => {
-    const unscanned = { ...timeline(0), ledger: { indexed: 0, spotify_total: null, count_matches: false, last_refresh: null, set_verified_at: null } };
+    const unscanned = { ...timeline(0), ledger: { indexed: 0, spotify_total: null, count_matches: false, unavailable: 0, last_refresh: null, set_verified_at: null } };
     api.fetchLikedTimeline.mockResolvedValueOnce(unscanned).mockResolvedValueOnce(timeline(7));
     api.refreshLikedIndex.mockResolvedValue({ kind: "full", indexed: 7, added: 7, removed: 0 });
     render(<LikedSongs />);

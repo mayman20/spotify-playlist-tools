@@ -287,12 +287,14 @@ export default function LikedSongs() {
             <CardContent className="flex flex-wrap items-center justify-between gap-3">
               <div className="text-sm">
                 <div className="flex items-center gap-1.5">
-                  {ledger?.count_matches ? <CheckCircle2 className="h-4 w-4 text-primary" /> : null}
-                  {ledger?.indexed.toLocaleString()} songs indexed
+                  {ledger?.set_verified_at ? <CheckCircle2 className="h-4 w-4 text-primary" /> : null}
+                  {ledger?.indexed.toLocaleString()} songs backed up
                   {ledger?.spotify_total !== null && ledger?.spotify_total !== undefined
                     ? ledger.count_matches
                       ? " · matches Spotify's count"
-                      : ` · Spotify reports ${ledger.spotify_total.toLocaleString()}`
+                      : ledger.unavailable > 0 && ledger.spotify_total - ledger.indexed === ledger.unavailable
+                        ? ` · Spotify also counts ${ledger.unavailable} song${ledger.unavailable === 1 ? "" : "s"} it no longer returns (pulled from the catalog)`
+                        : ` · Spotify reports ${ledger.spotify_total.toLocaleString()}; the next check reconciles it`
                     : ""}
                 </div>
                 <div className="text-xs text-muted-foreground">

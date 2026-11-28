@@ -692,6 +692,7 @@ export type LikedTimeline = {
     indexed: number;
     spotify_total: number | null;
     count_matches: boolean;
+    unavailable: number;
     last_refresh: string | null;
     set_verified_at: string | null;
   };

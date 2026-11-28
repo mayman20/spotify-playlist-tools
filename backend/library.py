@@ -468,32 +468,22 @@ def export_csv(rows: list[dict]) -> str:
 def ledger_status(settings: Settings, spotify_user_id: str) -> dict:
     """What the backup covers.
 
-    count_matches compares the index with Spotify's total at the latest refresh. A count match
-    can hide a swapped song, so set_verified_at is the last full scan whose song-ID set matched
-    Spotify exactly (full scans run at least weekly).
+    count_matches compares the index with Spotify's total at the latest refresh. unavailable is
+    how many songs Spotify counts but no longer returns (pulled from the catalog), measured by
+    the last full scan. set_verified_at is the last full scan, which only counts when it was
+    stable and complete (otherwise it is recorded as partial).
     """
     active = _active_ids(settings, spotify_user_id)
-    latest = _execute(
-        settings,
-        "SELECT scanned_at, spotify_total FROM lib_liked_scans WHERE spotify_user_id = %s ORDER BY scanned_at DESC LIMIT 1",
-        (spotify_user_id,),
-        fetch=True,
-    )
-    verified = _execute(
-        settings,
-        "SELECT MAX(scanned_at) FROM lib_liked_scans WHERE spotify_user_id = %s AND kind = 'full'"
-        " AND indexed_total = spotify_total",
-        (spotify_user_id,),
-        fetch=True,
-    )
-    spotify_total = latest[0][1] if latest else None
-    verified_at = verified[0][0] if verified and verified[0][0] else None
+    latest = _latest_scan(settings, spotify_user_id, ("head", "full", "partial"))
+    full = last_full_scan(settings, spotify_user_id)
+    spotify_total = latest["spotify_total"] if latest else None
     return {
         "indexed": len(active),
         "spotify_total": spotify_total,
         "count_matches": spotify_total is not None and spotify_total == len(active),
-        "last_refresh": _as_utc(latest[0][0]).isoformat() if latest else None,
-        "set_verified_at": _as_utc(verified_at).isoformat() if verified_at else None,
+        "unavailable": max(0, full["spotify_total"] - full["indexed_total"]) if full else 0,
+        "last_refresh": latest["scanned_at"].isoformat() if latest else None,
+        "set_verified_at": full["scanned_at"].isoformat() if full else None,
     }
 
 
